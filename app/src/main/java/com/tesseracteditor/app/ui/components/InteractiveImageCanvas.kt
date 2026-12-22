@@ -36,6 +36,7 @@ import com.tesseracteditor.app.ui.theme.AccentCyan
 import com.tesseracteditor.app.ui.theme.AccentGreen
 import com.tesseracteditor.app.ui.theme.StudioBackground
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -70,7 +71,7 @@ fun computeCanvasTransform(
         return CanvasTransform(1f, 0f, 0f)
     }
     val fitScale = min(canvasWidth / imageWidth, canvasHeight / imageHeight) * 0.96f
-    val displayScale = fitScale * userScale
+    val displayScale = (fitScale * userScale).coerceAtLeast(0.01f)
     val drawnW = imageWidth * displayScale
     val drawnH = imageHeight * displayScale
     val originX = (canvasWidth - drawnW) * 0.5f + userOffset.x
@@ -78,12 +79,33 @@ fun computeCanvasTransform(
     return CanvasTransform(displayScale, originX, originY)
 }
 
+fun clampPanOffset(
+    offset: Offset,
+    canvasWidth: Float,
+    canvasHeight: Float,
+    imageWidth: Float,
+    imageHeight: Float,
+    userScale: Float
+): Offset {
+    if (canvasWidth <= 0f || canvasHeight <= 0f || imageWidth <= 0f || imageHeight <= 0f) {
+        return Offset.Zero
+    }
+    val fitScale = min(canvasWidth / imageWidth, canvasHeight / imageHeight) * 0.96f
+    val drawnW = imageWidth * fitScale * userScale
+    val drawnH = imageHeight * fitScale * userScale
+    val maxPanX = max(canvasWidth * 0.35f, drawnW * 0.55f)
+    val maxPanY = max(canvasHeight * 0.35f, drawnH * 0.55f)
+    return Offset(
+        x = offset.x.coerceIn(-maxPanX, maxPanX),
+        y = offset.y.coerceIn(-maxPanY, maxPanY)
+    )
+}
+
 fun findHitBlock(
     blocks: List<EditableTextBlock>,
     imagePoint: Offset,
     slopPx: Float
 ): EditableTextBlock? {
-    // Prefer smallest matching block so nested/adjacent lines feel precise to tap
     return blocks
         .filter { it.bounds.contains(imagePoint.x, imagePoint.y, slop = slopPx) }
         .minByOrNull { it.bounds.width * it.bounds.height }
@@ -106,8 +128,9 @@ fun InteractiveImageCanvas(
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var userScale by remember { mutableFloatStateOf(1f) }
     var userOffset by remember { mutableStateOf(Offset.Zero) }
+    var lastTapTimeMs by remember { mutableStateOf(0L) }
+    var lastTapPos by remember { mutableStateOf(Offset.Zero) }
 
-    // Reset zoom/pan when a new image of different dimensions is loaded
     LaunchedEffect(bitmap.width, bitmap.height) {
         userScale = 1f
         userOffset = Offset.Zero
@@ -137,6 +160,7 @@ fun InteractiveImageCanvas(
                 val handleRadiusPx = 28.dp.toPx()
                 val touchSlopPx = 10.dp.toPx()
                 val tapSlopImgPx = 12.dp.toPx()
+                val doubleTapSlopPx = 42.dp.toPx()
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -144,6 +168,8 @@ fun InteractiveImageCanvas(
                     var dragMode = ActiveDragMode.NONE
                     var movedDistance = 0f
                     var lastSinglePos = startScreenPos
+                    var hadMultiTouch = false
+                    var prevPointerCount = 1
 
                     val currentTransform = latestTransform
                     val selectedBlock = latestBlocks.firstOrNull { it.id == latestSelectedId }
@@ -177,22 +203,36 @@ fun InteractiveImageCanvas(
                         if (pressedChanges.isEmpty()) break
 
                         if (pressedChanges.size >= 2) {
-                            // Multi-touch pinch zoom & pan always takes priority
                             if (dragMode == ActiveDragMode.MOVE_SELECTED_BOX ||
                                 dragMode == ActiveDragMode.RESIZE_SELECTED_BOX
                             ) {
                                 onEndBoxGesture()
                             }
+                            hadMultiTouch = true
+                            prevPointerCount = pressedChanges.size
                             dragMode = ActiveDragMode.PAN_CANVAS
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
                             val nextScale = (userScale * zoomChange).coerceIn(0.8f, 6.0f)
                             userScale = nextScale
-                            userOffset += panChange
+                            userOffset = clampPanOffset(
+                                offset = userOffset + panChange,
+                                canvasWidth = canvasSize.width.toFloat(),
+                                canvasHeight = canvasSize.height.toFloat(),
+                                imageWidth = bitmap.width.toFloat(),
+                                imageHeight = bitmap.height.toFloat(),
+                                userScale = nextScale
+                            )
                             movedDistance += hypot(panChange.x, panChange.y) + 20f
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         } else {
                             val change = pressedChanges.first()
+                            // Re-anchor smoothly when transitioning from 2 fingers back to 1 finger
+                            if (prevPointerCount >= 2) {
+                                lastSinglePos = change.position
+                                prevPointerCount = 1
+                                continue
+                            }
                             val delta = change.position - lastSinglePos
                             lastSinglePos = change.position
                             movedDistance += hypot(delta.x, delta.y)
@@ -216,7 +256,14 @@ fun InteractiveImageCanvas(
                                     }
                                     ActiveDragMode.NONE, ActiveDragMode.PAN_CANVAS -> {
                                         dragMode = ActiveDragMode.PAN_CANVAS
-                                        userOffset += delta
+                                        userOffset = clampPanOffset(
+                                            offset = userOffset + delta,
+                                            canvasWidth = canvasSize.width.toFloat(),
+                                            canvasHeight = canvasSize.height.toFloat(),
+                                            imageWidth = bitmap.width.toFloat(),
+                                            imageHeight = bitmap.height.toFloat(),
+                                            userScale = userScale
+                                        )
                                         change.consume()
                                     }
                                 }
@@ -230,18 +277,38 @@ fun InteractiveImageCanvas(
                         onEndBoxGesture()
                     }
 
-                    // Treat as a tap if movement stayed within touch slop
-                    if (movedDistance <= touchSlopPx) {
+                    if (!hadMultiTouch && movedDistance <= touchSlopPx) {
+                        val now = System.currentTimeMillis()
+                        val isDoubleTap = (now - lastTapTimeMs) <= 300L &&
+                            hypot(
+                                (startScreenPos.x - lastTapPos.x).toDouble(),
+                                (startScreenPos.y - lastTapPos.y).toDouble()
+                            ) <= doubleTapSlopPx
+
                         val t = latestTransform
                         val imgPt = t.screenToImage(startScreenPos)
-                        val hit = findHitBlock(
-                            blocks = latestBlocks,
-                            imagePoint = imgPt,
-                            slopPx = tapSlopImgPx / t.displayScale
-                        )
+                        val hit = if (latestShowBoxes) {
+                            findHitBlock(
+                                blocks = latestBlocks,
+                                imagePoint = imgPt,
+                                slopPx = tapSlopImgPx / t.displayScale
+                            )
+                        } else null
+
                         if (hit != null) {
+                            lastTapTimeMs = 0L
                             onBlockTapped(hit)
+                        } else if (isDoubleTap) {
+                            lastTapTimeMs = 0L
+                            if (userScale > 1.15f) {
+                                userScale = 1f
+                                userOffset = Offset.Zero
+                            } else {
+                                userScale = 2.2f
+                            }
                         } else {
+                            lastTapTimeMs = now
+                            lastTapPos = startScreenPos
                             onEmptyTapped()
                         }
                     }
@@ -307,7 +374,6 @@ fun InteractiveImageCanvas(
                     )
                 )
 
-                // Draw bottom-right resize handle for the active selected box
                 if (isSelected) {
                     drawCircle(
                         color = Color.White,

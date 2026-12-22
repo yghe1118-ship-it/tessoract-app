@@ -192,16 +192,19 @@ fun TextBlockEditSheet(
                         Switch(checked = autoFit, onCheckedChange = { autoFit = it })
                     }
                 }
+                val maxSliderFont = kotlin.math.max(240f, block.fontSizePx * 1.5f).coerceAtMost(320f)
                 Slider(
-                    value = fontSizePx.coerceIn(12f, 180f),
+                    value = fontSizePx.coerceIn(12f, maxSliderFont),
                     onValueChange = { fontSizePx = it },
-                    valueRange = 12f..180f
+                    valueRange = 12f..maxSliderFont
                 )
             }
 
             // Style & Alignment bar
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {

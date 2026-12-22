@@ -17,8 +17,11 @@ import com.tesseracteditor.app.model.OcrGranularity
 import com.tesseracteditor.app.model.OcrLayoutMode
 import com.tesseracteditor.app.ocr.LanguageManager
 import com.tesseracteditor.app.ocr.OcrEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 
@@ -68,8 +72,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(EditorUiState())
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
-    private val downloadProgressMap = mutableMapOf<String, Float>()
-    private val downloadErrorMap = mutableMapOf<String, String>()
+    private val downloadProgressMap = ConcurrentHashMap<String, Float>()
+    private val downloadErrorMap = ConcurrentHashMap<String, String>()
+    private var loadImageJob: Job? = null
     private var ocrJob: Job? = null
     private var renderJob: Job? = null
     private var gestureStartSnapshot: List<EditableTextBlock>? = null
@@ -95,8 +100,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val selected = _uiState.value.selectedLanguageCodes
         val list = languageManager.buildLanguageList(
             selectedCodes = selected,
-            downloadingProgress = downloadProgressMap.toMap(),
-            errors = downloadErrorMap.toMap()
+            downloadingProgress = HashMap(downloadProgressMap),
+            errors = HashMap(downloadErrorMap)
         )
         _uiState.update { it.copy(languages = list) }
     }
@@ -105,30 +110,38 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusMessage = null) }
     }
 
+    fun showStatusMessage(message: String) {
+        _uiState.update { it.copy(statusMessage = message) }
+    }
+
     fun loadImageFromUri(uri: Uri) {
+        loadImageJob?.cancel()
         ocrEngine.cancelCurrentRecognition()
-        ocrJob?.cancel()
-        viewModelScope.launch {
+        loadImageJob = viewModelScope.launch {
             val result = ImageIO.loadBitmapFromUri(getApplication(), uri)
             result.onSuccess { bitmap ->
-                setLoadedBitmap(bitmap)
+                setLoadedBitmap(bitmap, autoScan = true)
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = "加载图片失败：${err.localizedMessage}") }
+                _uiState.update {
+                    it.copy(statusMessage = "加载图片失败：${err.localizedMessage ?: "未知错误"}")
+                }
             }
         }
     }
 
     fun loadSampleImage() {
+        loadImageJob?.cancel()
         ocrEngine.cancelCurrentRecognition()
-        ocrJob?.cancel()
-        viewModelScope.launch {
+        loadImageJob = viewModelScope.launch {
             val bitmap = withContext(Dispatchers.Default) { ImageIO.generateSampleBitmap() }
-            setLoadedBitmap(bitmap)
+            setLoadedBitmap(bitmap, autoScan = true)
         }
     }
 
-    private fun setLoadedBitmap(bitmap: Bitmap) {
+    internal fun setLoadedBitmap(bitmap: Bitmap, autoScan: Boolean = true) {
+        renderJob?.cancel()
         history.clear()
+        gestureStartSnapshot = null
         _uiState.update {
             it.copy(
                 originalBitmap = bitmap,
@@ -142,15 +155,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canRedo = false
             )
         }
-        runOcr()
+        if (autoScan) {
+            runOcr()
+        }
+    }
+
+    internal fun setDetectedBlocksForTest(blocks: List<EditableTextBlock>) {
+        history.clear()
+        applyBlocksState(blocks)
     }
 
     fun runOcr() {
         val bitmap = _uiState.value.originalBitmap ?: return
+        val previousOcr = ocrJob
         ocrEngine.cancelCurrentRecognition()
-        ocrJob?.cancel()
 
         ocrJob = viewModelScope.launch {
+            previousOcr?.cancelAndJoin()
+
             if (_uiState.value.isInitializingModels) {
                 languageManager.ensureBundledLanguagesExtracted()
                 refreshLanguageList()
@@ -196,13 +218,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     )
                 }
-                scheduleReRender()
+                scheduleReRender(debounceMs = 0L)
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isScanning = false,
-                        statusMessage = "OCR 识别中断或失败：${err.localizedMessage}"
-                    )
+                if (err is CancellationException) {
+                    _uiState.update { it.copy(isScanning = false) }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = "OCR 识别中断或失败：${err.localizedMessage ?: "未知错误"}"
+                        )
+                    }
                 }
             }
         }
@@ -248,7 +274,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             current.filterNot { it.id == id }
         } else {
             val bitmap = _uiState.value.originalBitmap
-            val sampled = if (bitmap != null) {
+            val sampled = if (bitmap != null && !bitmap.isRecycled) {
                 ColorSampler.sampleBitmap(bitmap, target.originalBounds)
             } else null
 
@@ -281,13 +307,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addCustomTextBlock() {
         val bitmap = _uiState.value.originalBitmap ?: return
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
+
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
-        val boxW = (w * 0.48f).coerceIn(140f, w * 0.85f)
-        val boxH = (h * 0.08f).coerceIn(48f, h * 0.25f)
-        val left = (w - boxW) * 0.5f
-        val top = (h - boxH) * 0.5f
-        val bounds = BoxRect(left, top, left + boxW, top + boxH)
+
+        // Safe bounds calculation even for very small images (avoid coerceIn(min > max))
+        val maxBoxW = max(12f, w * 0.85f)
+        val minBoxW = min(140f, maxBoxW)
+        val boxW = (w * 0.48f).coerceIn(minBoxW, maxBoxW)
+
+        val maxBoxH = max(12f, h * 0.25f)
+        val minBoxH = min(48f, maxBoxH)
+        val boxH = (h * 0.08f).coerceIn(minBoxH, maxBoxH)
+
+        val left = max(0f, (w - boxW) * 0.5f)
+        val top = max(0f, (h - boxH) * 0.5f)
+        val bounds = BoxRect(left, top, min(w, left + boxW), min(h, top + boxH))
         val sampled = ColorSampler.sampleBitmap(bitmap, bounds)
 
         val newBlock = EditableTextBlock(
@@ -303,7 +339,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             backgroundColor = sampled.backgroundColor,
             edgeColors = sampled.edgeColors,
             textColor = sampled.textColor,
-            fontSizePx = (boxH * 0.70f).coerceIn(18f, 120f),
+            fontSizePx = (boxH * 0.70f).coerceIn(12f, 120f),
             autoFitText = true
         )
 
@@ -334,8 +370,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val next = _uiState.value.blocks.map { block ->
             if (block.id != selectedId) return@map block
-            val bw = block.bounds.width
-            val bh = block.bounds.height
+            val bw = min(block.bounds.width, maxW)
+            val bh = min(block.bounds.height, maxH)
             val newLeft = (block.bounds.left + dxImage).coerceIn(0f, max(0f, maxW - bw))
             val newTop = (block.bounds.top + dyImage).coerceIn(0f, max(0f, maxH - bh))
             block.copy(
@@ -344,7 +380,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         _uiState.update { it.copy(blocks = next) }
-        scheduleReRender()
+        scheduleReRender(debounceMs = 24L)
     }
 
     fun resizeSelectedBlock(dwImage: Float, dhImage: Float) {
@@ -355,15 +391,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val next = _uiState.value.blocks.map { block ->
             if (block.id != selectedId) return@map block
-            val newRight = (block.bounds.right + dwImage).coerceIn(block.bounds.left + 28f, maxW)
-            val newBottom = (block.bounds.bottom + dhImage).coerceIn(block.bounds.top + 20f, maxH)
+            val minRight = min(maxW, block.bounds.left + min(28f, maxW))
+            val minBottom = min(maxH, block.bounds.top + min(20f, maxH))
+            val newRight = (block.bounds.right + dwImage).coerceIn(minRight, maxW)
+            val newBottom = (block.bounds.bottom + dhImage).coerceIn(minBottom, maxH)
             block.copy(
                 bounds = BoxRect(block.bounds.left, block.bounds.top, newRight, newBottom),
                 isModified = true
             )
         }
         _uiState.update { it.copy(blocks = next) }
-        scheduleReRender()
+        scheduleReRender(debounceMs = 24L)
     }
 
     fun endBoxGesture() {
@@ -374,6 +412,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(canUndo = history.canUndo, canRedo = history.canRedo)
             }
+            scheduleReRender(debounceMs = 0L)
         }
     }
 
@@ -395,20 +434,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canRedo = history.canRedo
             )
         }
-        scheduleReRender()
+        scheduleReRender(debounceMs = 0L)
     }
 
-    private fun scheduleReRender() {
+    private fun scheduleReRender(debounceMs: Long) {
         val original = _uiState.value.originalBitmap ?: return
+        if (original.isRecycled) return
         val blocksSnapshot = _uiState.value.blocks
         renderJob?.cancel()
         renderJob = viewModelScope.launch(Dispatchers.Default) {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            if (_uiState.value.originalBitmap !== original || original.isRecycled) return@launch
             val composed = if (blocksSnapshot.none { it.hasVisualEffect }) {
                 original
             } else {
                 ImageRenderer.renderFullBitmap(original, blocksSnapshot)
             }
-            _uiState.update { it.copy(renderedBitmap = composed) }
+            if (_uiState.value.originalBitmap === original) {
+                _uiState.update { it.copy(renderedBitmap = composed) }
+            } else if (composed !== original && !composed.isRecycled) {
+                composed.recycle()
+            }
         }
     }
 
@@ -446,9 +494,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadLanguage(code: String) {
-        if (downloadProgressMap.containsKey(code)) return
+        if (downloadProgressMap.putIfAbsent(code, 0.02f) != null) return
         downloadErrorMap.remove(code)
-        downloadProgressMap[code] = 0.02f
         refreshLanguageList()
 
         viewModelScope.launch {
@@ -458,7 +505,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             downloadProgressMap.remove(code)
             result.onSuccess {
-                // Automatically select newly downloaded language
                 val nextSelected = _uiState.value.selectedLanguageCodes + code
                 _uiState.update {
                     it.copy(
@@ -496,7 +542,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 ImageRenderer.renderFullBitmap(original, blocks)
             }
             val result = ImageIO.saveToGallery(getApplication(), finalBitmap, format)
-            if (finalBitmap != original) {
+            if (finalBitmap !== original && !finalBitmap.isRecycled) {
                 finalBitmap.recycle()
             }
             _uiState.update {
@@ -504,7 +550,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isExporting = false,
                     statusMessage = result.fold(
                         onSuccess = { msg -> msg },
-                        onFailure = { e -> "保存失败：${e.localizedMessage}" }
+                        onFailure = { e -> "保存失败：${e.localizedMessage ?: "未知错误"}" }
                     )
                 )
             }
@@ -520,20 +566,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 ImageRenderer.renderFullBitmap(original, blocks)
             }
             val result = ImageIO.exportForShare(getApplication(), finalBitmap, format)
-            if (finalBitmap != original) {
+            if (finalBitmap !== original && !finalBitmap.isRecycled) {
                 finalBitmap.recycle()
             }
             _uiState.update { it.copy(isExporting = false) }
             result.onSuccess { uri ->
                 onShareReady(uri, format.mimeType)
             }.onFailure { e ->
-                _uiState.update { it.copy(statusMessage = "导出分享失败：${e.localizedMessage}") }
+                _uiState.update {
+                    it.copy(statusMessage = "导出分享失败：${e.localizedMessage ?: "未知错误"}")
+                }
             }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        loadImageJob?.cancel()
+        renderJob?.cancel()
         ocrEngine.cancelCurrentRecognition()
     }
 }

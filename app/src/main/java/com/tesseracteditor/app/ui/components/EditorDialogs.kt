@@ -1,5 +1,6 @@
 package com.tesseracteditor.app.ui.components
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -219,7 +221,10 @@ fun OcrSettingsDialog(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("版面分析模式（PSM）", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OcrLayoutMode.entries.forEach { m ->
                             FilterChip(
                                 selected = pickedLayout == m,
@@ -229,7 +234,7 @@ fun OcrSettingsDialog(
                         }
                     }
                     Text(
-                        text = "文档、截图优先用「自动版面」；海报、招牌或零散文字推荐「稀疏/海报」。",
+                        text = "「自动版面」适合文档/截图/深浅混排；「海报/卡片」启用 Sauvola 自适应二值化，专为彩色卡片与带边框海报优化；「稀疏文字」适合零散标语。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -281,31 +286,38 @@ fun ExportDialog(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onShare(selectedFormat)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("分享")
+                    }
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            onSaveToGallery(selectedFormat)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("存到相册")
+                    }
+                }
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = {
-                    onDismiss()
-                    onShare(selectedFormat)
-                }) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("分享")
-                }
-                Button(onClick = {
-                    onDismiss()
-                    onSaveToGallery(selectedFormat)
-                }) {
-                    Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("存到相册")
-                }
-            }
-        },
-        dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text("关闭")
             }
         }
     )

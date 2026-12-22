@@ -22,7 +22,8 @@ enum class OcrGranularity(val label: String) {
 
 enum class OcrLayoutMode(val label: String) {
     AUTO("自动版面"),
-    SPARSE("稀疏/海报")
+    POSTER("海报/卡片"),
+    SPARSE("稀疏文字")
 }
 
 data class BoxRect(

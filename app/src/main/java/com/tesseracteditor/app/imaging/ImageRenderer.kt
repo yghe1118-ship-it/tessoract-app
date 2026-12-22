@@ -23,7 +23,11 @@ object ImageRenderer {
         original: Bitmap,
         blocks: List<EditableTextBlock>
     ): Bitmap {
+        require(!original.isRecycled) { "Original bitmap has been recycled" }
         val output = original.copy(Bitmap.Config.ARGB_8888, true)
+            ?: Bitmap.createBitmap(original.width, original.height, Bitmap.Config.ARGB_8888).also { fallback ->
+                Canvas(fallback).drawBitmap(original, 0f, 0f, null)
+            }
         val canvas = Canvas(output)
         renderBlocksOntoCanvas(canvas, blocks, original.width.toFloat(), original.height.toFloat())
         return output
@@ -71,6 +75,7 @@ object ImageRenderer {
             min(imageWidth, srcBounds.right + expand),
             min(imageHeight, srcBounds.bottom + expand)
         )
+        if (rect.width() < 1f || rect.height() < 1f) return
         val cornerRadius = min(rect.width(), rect.height()) * 0.08f
 
         when (block.eraseMode) {

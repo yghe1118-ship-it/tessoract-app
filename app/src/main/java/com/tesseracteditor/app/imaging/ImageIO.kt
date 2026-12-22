@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -26,6 +27,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 enum class ExportFormat(val label: String, val extension: String, val mimeType: String) {
     PNG("PNG 无损", "png", "image/png"),
@@ -36,65 +38,151 @@ object ImageIO {
 
     private const val MAX_IMAGE_EDGE = 3200
 
+    internal fun computeTargetSize(rawWidth: Int, rawHeight: Int, maxEdge: Int = MAX_IMAGE_EDGE): Pair<Int, Int> {
+        if (rawWidth <= 0 || rawHeight <= 0) return 0 to 0
+        val longest = max(rawWidth, rawHeight)
+        if (longest <= maxEdge) return rawWidth to rawHeight
+        val ratio = maxEdge.toFloat() / longest.toFloat()
+        return max(1, (rawWidth * ratio).roundToInt()) to max(1, (rawHeight * ratio).roundToInt())
+    }
+
+    internal fun computeInSampleSize(rawWidth: Int, rawHeight: Int, maxEdge: Int = MAX_IMAGE_EDGE): Int {
+        var sampleSize = 1
+        while (max(rawWidth / sampleSize, rawHeight / sampleSize) > maxEdge) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
     suspend fun loadBitmapFromUri(context: Context, uri: Uri): Result<Bitmap> =
         withContext(Dispatchers.IO) {
             try {
-                // Step 1: Read image bounds
-                val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, boundsOptions)
-                } ?: return@withContext Result.failure(IllegalArgumentException("无法读取图片文件"))
+                // Single-pass copy to app cache guarantees strict one-shot content:// providers
+                // (Photo Picker, cloud galleries, OEM ROMs) are never opened twice.
+                val tempFile = copyUriToTempFile(context, uri)
+                    ?: return@withContext Result.failure(IllegalArgumentException("无法读取图片文件"))
 
-                val rawW = boundsOptions.outWidth
-                val rawH = boundsOptions.outHeight
-                if (rawW <= 0 || rawH <= 0) {
-                    return@withContext Result.failure(IllegalArgumentException("无效的图片格式"))
+                try {
+                    // Path 1: Android 9+ ImageDecoder on local file (handles HEIC/WebP, EXIF rotation natively)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val decoded = runCatching { decodeFileWithImageDecoder(tempFile) }.getOrNull()
+                        if (decoded != null) {
+                            return@withContext Result.success(ensureSoftwareArgb8888(decoded))
+                        }
+                    }
+
+                    // Path 2: BitmapFactory + ExifInterface fallback (API 24-27 or non-standard formats)
+                    val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    // Note: decodeFile with inJustDecodeBounds = true always returns null by design!
+                    BitmapFactory.decodeFile(tempFile.absolutePath, boundsOptions)
+
+                    val rawW = boundsOptions.outWidth
+                    val rawH = boundsOptions.outHeight
+                    if (rawW <= 0 || rawH <= 0) {
+                        return@withContext Result.failure(IllegalArgumentException("无效的图片格式"))
+                    }
+
+                    val decodeOptions = BitmapFactory.Options().apply {
+                        inSampleSize = computeInSampleSize(rawW, rawH)
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val decoded = BitmapFactory.decodeFile(tempFile.absolutePath, decodeOptions)
+                        ?: return@withContext Result.failure(IllegalStateException("图片解码失败"))
+
+                    val rotationDegrees = readExifRotationFromFile(tempFile)
+                    val oriented = if (rotationDegrees != 0) {
+                        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                        val rotated = Bitmap.createBitmap(
+                            decoded, 0, 0, decoded.width, decoded.height, matrix, true
+                        )
+                        if (rotated != decoded) decoded.recycle()
+                        rotated
+                    } else {
+                        decoded
+                    }
+
+                    Result.success(ensureSoftwareArgb8888(oriented))
+                } finally {
+                    tempFile.delete()
                 }
-
-                // Step 2: Calculate sample size to avoid OOM on huge 50MP+ photos
-                var sampleSize = 1
-                while (max(rawW / sampleSize, rawH / sampleSize) > MAX_IMAGE_EDGE) {
-                    sampleSize *= 2
-                }
-
-                val decodeOptions = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, decodeOptions)
-                } ?: return@withContext Result.failure(IllegalStateException("图片解码失败"))
-
-                // Step 3: Apply EXIF orientation
-                val rotationDegrees = readExifRotation(context, uri)
-                val oriented = if (rotationDegrees != 0) {
-                    val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                    val rotated = Bitmap.createBitmap(
-                        decoded, 0, 0, decoded.width, decoded.height, matrix, true
-                    )
-                    if (rotated != decoded) decoded.recycle()
-                    rotated
-                } else {
-                    decoded
-                }
-
-                Result.success(oriented)
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
 
-    private fun readExifRotation(context: Context, uri: Uri): Int {
-        return try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
+    private fun decodeFileWithImageDecoder(file: File): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val source = ImageDecoder.createSource(file)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            val size = info.size
+            val (targetW, targetH) = computeTargetSize(size.width, size.height)
+            if (targetW > 0 && targetH > 0 && (targetW != size.width || targetH != size.height)) {
+                decoder.setTargetSize(targetW, targetH)
+            }
+        }
+    }
+
+    private fun copyUriToTempFile(context: Context, uri: Uri): File? {
+        val dir = File(context.cacheDir, "imports").apply { mkdirs() }
+        val tempFile = File.createTempFile("import_", ".img", dir)
+
+        // Attempt 1: standard ContentResolver.openInputStream
+        val copiedViaStream = runCatching {
+            val stream = context.contentResolver.openInputStream(uri) ?: return@runCatching false
+            stream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, bufferSize = 32 * 1024)
                 }
-            } ?: 0
+            }
+            tempFile.length() > 0L
+        }.getOrDefault(false)
+
+        if (copiedViaStream) return tempFile
+
+        // Attempt 2: fallback to openFileDescriptor for OEM gallery providers that reject openInputStream
+        val copiedViaPfd = runCatching {
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@runCatching false
+            pfd.use { descriptor ->
+                java.io.FileInputStream(descriptor.fileDescriptor).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+            }
+            tempFile.length() > 0L
+        }.getOrDefault(false)
+
+        if (copiedViaPfd) return tempFile
+
+        tempFile.delete()
+        return null
+    }
+
+    private fun ensureSoftwareArgb8888(bitmap: Bitmap): Bitmap {
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bitmap.config == Bitmap.Config.HARDWARE
+        if (!isHardware && bitmap.config == Bitmap.Config.ARGB_8888) {
+            return bitmap
+        }
+        val converted = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        if (converted != null && converted != bitmap) {
+            bitmap.recycle()
+            return converted
+        }
+        return bitmap
+    }
+
+    private fun readExifRotationFromFile(file: File): Int {
+        return try {
+            val exif = ExifInterface(file.absolutePath)
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
         } catch (_: Exception) {
             0
         }
@@ -132,23 +220,40 @@ object ImageIO {
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: return@withContext Result.failure(IllegalStateException("无法创建相册文件"))
 
-                resolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(compressFormat, quality, out)
-                } ?: return@withContext Result.failure(IllegalStateException("无法写入图片数据"))
-
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                try {
+                    val outStream = resolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("无法写入图片数据")
+                    outStream.use { out ->
+                        if (!bitmap.compress(compressFormat, quality, out)) {
+                            throw IllegalStateException("图片编码压缩失败")
+                        }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
                 Result.success("已保存至相册/TesseractEditor/$fileName")
             } else {
+                @Suppress("DEPRECATION")
                 val picturesDir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                     "TesseractEditor"
                 ).apply { mkdirs() }
                 val outFile = File(picturesDir, fileName)
                 FileOutputStream(outFile).use { out ->
-                    bitmap.compress(compressFormat, quality, out)
+                    if (!bitmap.compress(compressFormat, quality, out)) {
+                        throw IllegalStateException("图片编码压缩失败")
+                    }
                 }
+                android.media.MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(outFile.absolutePath),
+                    arrayOf(format.mimeType),
+                    null
+                )
                 Result.success("已保存至 ${outFile.absolutePath}")
             }
         } catch (e: Exception) {

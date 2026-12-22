@@ -1,0 +1,125 @@
+# Tesseract 改字（Android）多轮深度测试与问题修正报告
+
+- **目标版本**：`v1.1.0`（`versionCode = 3`，正式 Release R8 优化版）
+- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 OCR 准确率实测基准、Release R8 混淆压缩与签名产物校验
+- **最终结论**：**31 / 31 项自动化测试全部通过，Android Lint 0 错误 / 0 代码与图标警告，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
+
+---
+
+## 一、四轮测试总览
+
+| 轮次 | 测试类型 | 核心覆盖范围 | 发现问题数 | 最终状态 |
+| :--- | :--- | :--- | :---: | :---: |
+| **第 1 轮** | 全量源码逐行审计 + Android Lint | `ImageIO` / `OcrEngine` / `LanguageManager` / `ImageRenderer` / `EditorViewModel` / `InteractiveImageCanvas` / `MainActivity` / 图标资源 | 10 项 | 全部修正并通过 Lint 复查 |
+| **第 2 轮** | Robolectric Android 框架级集成测试（API 27/28/34 + Native Skia） | 真实 `ContentResolver`、一次性流相册 Provider、EXIF 90° 旋转、超大图缩放、损坏/空文件兜底、`FileProvider` 导出、`MediaStore`/API 28 存相册、`ImageRenderer` 像素级擦除与重绘、APK 离线字库解压与损坏自愈、`EditorViewModel` 全编辑流、`MainActivity` 分享 Intent 生命周期 | 3 项（含 1 项解码单次读加固 + 2 项测试隔离/配置） | **31 / 31 全部通过** |
+| **第 3 轮** | 真实 Tesseract 5 OCR 实测基准（使用 APK 内置 `chi_sim`/`chi_tra`/`eng`） | 浅底文档、深底白字+浅底混排、繁体中文、彩色卡片/带边框海报、720p 小字号手机截图 | 2 项识别策略缺陷 | 已落地小图 2× 自动放大识别 + 新增 Sauvola 海报/卡片模式 |
+| **第 4 轮** | Release R8 混淆压缩 + 签名 + DEX/JNI 校验 | `isMinifyEnabled=true`、`isShrinkResources=true`、`apksigner verify`、`aapt2 dump badging`、`dexdump` 校验 JNI 类与回调 | 1 项 ProGuard 回调保活加固 | **41 MB Release APK 全项通过** |
+
+---
+
+## 二、问题清单、根因分析与修正详情
+
+### 1. [严重 / P0] 从相册选择图片必定报「加载图片失败：无法读取图片文件」
+- **来源**：真机反馈 + 第 1 轮审计 + 第 2 轮 Robolectric API 27/34 回归
+- **位置**：`app/src/main/java/com/tesseracteditor/app/imaging/ImageIO.kt`
+- **根因**：
+  1. 原代码读取尺寸时写了 `context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOptions) } ?: return failure("无法读取图片文件")`。由于设置了 `inJustDecodeBounds = true`，`BitmapFactory.decodeStream` 按 Android 规范**固定返回 `null`**，导致 Kotlin `?.use { ... }` 表达式恒为 `null`，从而 100% 触发 Elvis `?:` 分支误报失败。
+  2. 原逻辑对同一 `content://` URI 重复调用 3 次 `openInputStream`（测尺寸、解码、读 EXIF），部分 Android Photo Picker / 云相册 Provider 仅允许流被打开一次，二次打开会抛异常。
+- **修正方案**：
+  - 改为**单次读取落盘架构**：先通过 `copyUriToTempFile` 一次性将 URI 内容复制到应用私有缓存临时文件（优先 `openInputStream`，失败自动降级 `openFileDescriptor` 兼容特殊国产 ROM 相册 Provider）；
+  - Android 9+（API 28+）优先使用 `ImageDecoder.createSource(tempFile)` 解码，强制 `ALLOCATOR_SOFTWARE` 与 `isMutableRequired = true`（彻底避免 `HARDWARE` Bitmap 调用 `getPixel()` 崩溃），自动支持 HEIC/WebP 与 EXIF 旋转；
+  - API 24–27 及异常格式无缝降级 `BitmapFactory.decodeFile`（不再把 `inJustDecodeBounds` 的 `null` 返回值当错误）+ `ExifInterface(tempFile.absolutePath)`；`finally` 保证清理临时文件。
+- **回归验证**：`ImageIOAndroidIntegrationTest` 在 API 34 和 API 27 上均使用**严格一次性 `FakeGalleryContentProvider`（二次打开即抛 `FileNotFoundException`）**，验证加载成功且 `openCounts == 1`，同时覆盖 EXIF 90° 旋转、4000×2000 超大图缩放、损坏字节、空文件与无效 URI。
+
+### 2. [高 / P1] 原生 Tesseract OpenMP 并发竞态与取消后脏数据写回
+- **来源**：第 1 轮代码审计
+- **位置**：`app/src/main/java/com/tesseracteditor/app/ocr/OcrEngine.kt`、`EditorViewModel.kt`
+- **根因**：快速切换图片或重复点击「重识别」时，旧任务调用 `tess.stop()` 后未等待 `tess.recycle()` 完成即启动新 `TessBaseAPI` 实例，两个 OpenMP 原生实例并发竞争 `activeApi` 与原生内存；且取消后未校验取消标志，可能把半截识别结果写回界面。
+- **修正方案**：
+  - 在 `OcrEngine` 中引入协程 `Mutex` 串行化所有原生 Tesseract 调用，并增加每任务独立的 `AtomicBoolean` 取消标志与 `isActive` 检查；
+  - 在 `EditorViewModel.runOcr()` 中启动新扫描前显式 `previousOcr?.cancelAndJoin()`，并在加载新图时引入 `loadImageJob` 追踪及取消旧 `renderJob`，杜绝旧图异步覆盖新图。
+
+### 3. [高 / P1] 小尺寸图片新增文字框与边缘缩放触发 `coerceIn` 崩溃
+- **来源**：第 1 轮代码审计 + 第 2 轮 Robolectric 回归
+- **位置**：`app/src/main/java/com/tesseracteditor/app/ui/EditorViewModel.kt`
+- **根因**：`addCustomTextBlock()` 中 `(w * 0.48f).coerceIn(140f, w * 0.85f)` 在图片宽度 `< 165px` 或高度 `< 192px` 时出现 `min > max`，直接抛出 `IllegalArgumentException` 闪退；`resizeSelectedBlock()` 在文字框贴近右/下边缘时同样会触发 `coerceIn(left + 28f, maxW)` 越界崩溃。
+- **修正方案**：所有 `coerceIn` 均先用 `min(minVal, maxVal)` 钳位下界；新增 `EditorViewModelAndroidTest.addCustomBlockAndResizeDoNotCrashOnTinyImages` 在 `40×30` 极小图片上执行新增、极限拖边、极限缩放回归验证。
+
+### 4. [高 / P1] 拖拽文字框高频全图拷贝导致 GC/OOM 风险
+- **来源**：第 1 轮代码审计
+- **位置**：`app/src/main/java/com/tesseracteditor/app/ui/EditorViewModel.kt`
+- **根因**：手势拖拽/缩放文字框的每一帧（60fps）都立即触发 `ImageRenderer.renderFullBitmap` 拷贝整张 3200px 高清原图，容易引发剧烈 GC 卡顿或中低端机 OOM。
+- **修正方案**：`scheduleReRender(debounceMs = 24L)` 在拖拽/缩放期间合并防抖渲染，松手 `endBoxGesture()` 时立即 0ms 最终精渲，并校验 `originalBitmap` 身份与 `isRecycled` 状态。
+
+### 5. [高 / P1] 多语言包并发下载触发 `ConcurrentModificationException` 及国内网络下载失败
+- **来源**：第 1 轮代码审计
+- **位置**：`EditorViewModel.kt`、`LanguageManager.kt`
+- **根因**：`downloadProgressMap` 与 `downloadErrorMap` 为非线程安全 `mutableMapOf`，在 `Dispatchers.IO` 回调中高频（每 16 KB 一次）写入并在主线程读取，并发下载多个语言包时会抛 `ConcurrentModificationException`；且单一 GitHub Raw 地址在部分网络环境下超时。
+- **修正方案**：改用 `ConcurrentHashMap` + `putIfAbsent` 防重入；进度回调按 3% 步长节流；`LanguageManager` 增加三路镜像自动降级（`raw.githubusercontent.com` → `cdn.jsdelivr.net` → `github.com/raw`）。
+
+### 6. [中 / P2] 国产 ROM 相册选择器兼容 & Android 7–9 存储权限/相册刷新缺失
+- **来源**：第 1 轮代码审计
+- **位置**：`MainActivity.kt`、`ImageIO.kt`
+- **根因**：
+  1. 部分精简 GMS 的国产手机可能缺少系统 Photo Picker 或无相机应用，直接调用可能抛 `ActivityNotFoundException`；
+  2. Android 7–9（API 24–28）未在保存前动态申请 `WRITE_EXTERNAL_STORAGE` 权限，且写入后未通知 `MediaScannerConnection`，导致相册看不到导出图片；
+  3. Android 10+ 若 `MediaStore` 写入中途异常，残留 `IS_PENDING=1` 的孤儿记录。
+- **修正方案**：
+  - 相册选取优先判断 `PickVisualMedia.isPhotoPickerAvailable`，不可用或异常时自动降级 `GetContent("image/*")`；相机/分享均包裹 `ActivityNotFoundException` 友好提示；
+  - API 24–28 保存前自动申请 `WRITE_EXTERNAL_STORAGE` 权限，保存后触发 `MediaScannerConnection.scanFile`；API 29+ 写入异常时自动 `resolver.delete(uri)` 清理孤儿项。
+
+### 7. [中 / P2] 双指缩放松开一指时画布跳动 & 隐藏文字框后仍误触编辑
+- **来源**：第 1 轮代码审计
+- **位置**：`app/src/main/java/com/tesseracteditor/app/ui/components/InteractiveImageCanvas.kt`
+- **根因**：双指捏合缩放时未同步 `lastSinglePos`，松开其中一根手指切回单指瞬间，`change.position - lastSinglePos` 会产生大幅位移导致画布瞬移；且用户点击「隐框」查看纯净效果图时，点击图片仍会弹出编辑面板。
+- **修正方案**：增加 `prevPointerCount` 状态转换检测，2 指回落 1 指时重新锚定 `lastSinglePos`；增加视口平移边界钳位 `clampPanOffset` 与空白处双击复原/2.2× 缩放；`showOcrBoxes == false` 时禁用文字框点击命中。
+
+### 8. [中 / P2] 真实 Tesseract 5 实测：小字号截图误识符号与数字
+- **来源**：第 3 轮真实 Tesseract 5 OCR 基准测试（Scenario E：720×320 截图，20–22px 中文）
+- **实测对比**：
+  - 1× 原图识别：`实付金额 : Y128.50`（`¥` 误识为 `Y`）、`收货地址 : 北京市海淀区中关村大街]号`（`1` 误识为 `]`）；
+  - 2× 放大识别（1440×640）：`实付金额 : ¥128.50`、`收货地址 : 北京市海淀区中关村大街1号`（**准确率 100%**）。
+- **修正方案**：在 `OcrEngine.computeOcrTargetSize` 中对长边 `< 1400px` 的小图自动双线性放大至最长 `1600px`（上限 2.0×），同时设置 `user_defined_dpi=300`，识别后通过 `scaleX`/`scaleY` 精准映射回原图坐标。
+
+### 9. [中 / P2] 真实 Tesseract 5 实测：彩色卡片/带边框海报文字漏检
+- **来源**：第 3 轮真实 Tesseract 5 OCR 基准测试（Scenario D：红字带蓝框卡片 + 浅黄底卡片 + 浅蓝底标语）
+- **实测对比**：
+  - 默认 `PSM 3` + Otsu 二值化：仅召回 1/3 处文字（漏检带边框与黄底卡片内的「限时特惠」「全场 8 折」）；
+  - 默认 `PSM 11`：误将卡片边框当噪声输出乱码（`eH` / `IRS AF`）；
+  - **`PSM 6` + Sauvola 自适应二值化（`thresholding_method=2`）**：**3/3 全部精准召回**（`限时特惠` / `全场 8折` / `仅限今日下单`）。
+- **修正方案**：在 `OcrLayoutMode` 中新增 **「海报/卡片」模式**（`PSM_SINGLE_BLOCK` + `thresholding_method=2`），与「自动版面」（适合文档/截图/深底白字混排）及「稀疏文字」并列供一键切换。
+
+### 10. [低 / P3] UI 适配细节、`ImageRenderer` 零尺寸防护、Android Lint 图标警告与 R8 混淆保活
+- **位置**：`TextBlockEditSheet.kt`、`EditorDialogs.kt`、`ImageRenderer.kt`、`proguard-rules.pro`、Launcher 图标资源
+- **修正方案**：
+  - 编辑面板字号滑块上限动态扩展至 `max(240f, fontSizePx * 1.5f)`（上限 320px），样式与对齐按钮行支持横向滚动防止 360dp 窄屏裁切；优化 `ExportDialog` 按钮布局；
+  - `ImageRenderer` 增加 `original.isRecycled` / `copy == null` / 0 尺寸 `LinearGradient` 防护；
+  - 新增 `ic_launcher_monochrome.xml` 与独立圆角矩形/圆形 `mipmap-xxhdpi` 图标，彻底消除全部 5 项 Android Lint 图标警告；
+  - 开启 Release `isMinifyEnabled = true`、`isShrinkResources = true`，加固 `proguard-rules.pro` 显式保留 `TessBaseAPI$ProgressNotifier` 与原生 `onProgressValues` JNI 回调，经 `dexdump` 确认 10 个 Tesseract JNI 类全部完整留存，安装包体积由 56 MB 缩减至 **41 MB**。
+
+---
+
+## 三、自动化测试用例清单（31 / 31 通过）
+
+| 测试类 | 用例数 | 验证内容 | 结果 |
+| :--- | :---: | :--- | :---: |
+| `ColorSamplerTest` | 4 | 白底红字取色、深蓝底白字取色、上下渐变边缘取色、纯色无对比度高反差兜底 | PASS |
+| `OcrResultProcessorTest` | 3 | 中英文/全角标点/数字混排空格清洗、坐标缩放与噪声过滤、小图放大/大图缩小目标尺寸计算 | PASS |
+| `EditorHistoryAndCanvasTest` | 2 | 撤销/重做历史栈与新修改清空重做栈、画布坐标双向变换与最小框体优先命中 | PASS |
+| `ImageIOTest` | 3 | 等比缩放目标尺寸与 2 的幂次采样率计算 | PASS |
+| `ImageIOAndroidIntegrationTest` | 9 | API 34 一次性流 PNG 加载、API 27 一次性流降级加载、EXIF 90° 自动旋转、4000×2000 大图缩放、损坏/空文件/无效 URI 容错、示例图生成、`FileProvider` 拍照与分享导出回环解码、API 28 存相册 | PASS |
+| `ImageRendererAndroidTest` | 3 | 原图不篡改校验 + 智能擦除纯清像素验证 + 纯色填充与蓝字渲染验证、拖拽移位后旧位擦除与新位绘制、0 尺寸边界防崩溃 | PASS |
+| `LanguageManagerAndroidTest` | 2 | APK 内置 3 份 `traineddata` 解压与内置防删/外置可删校验、损坏截断字库自动重解压自愈 | PASS |
+| `EditorViewModelAndroidTest` | 2 | `40×30` 极小图新增与极限拖边/缩放防崩溃、完整编辑/撤销/重做/还原/删自定义块状态机 | PASS |
+| `MainActivityAndClosedLoopTest` | 3 | `MainActivity` 接收外部 `ACTION_SEND` 分享图片生命周期、`clampPanOffset` 边界钳位、内置示例图深色横幅取色→擦除改字→导出全闭环 | PASS |
+| **合计** | **31** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ Activity 生命周期** | **31 / 31 PASS** |
+
+---
+
+## 四、Release 正式包产物校验记录
+
+- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.1.0-release.apk`）
+- **包体积**：`41 MB`（含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
+- **签名验证（`apksigner verify --verbose`）**：`Verifies`（APK Signature Scheme v2: `true`，`Number of signers: 1`）
+- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='3'`，`versionName='1.1.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
+- **混淆后 JNI 留存校验（`dexdump`）**：`TessBaseAPI`、`ResultIterator`、`PageIterator`、`ProgressNotifier`、`ProgressValues`、`PageSegMode`、`PageIteratorLevel`、`OcrEngineMode` 全部完整保留

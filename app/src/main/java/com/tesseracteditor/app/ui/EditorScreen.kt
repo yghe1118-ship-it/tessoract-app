@@ -69,6 +69,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tesseracteditor.app.imaging.ExportFormat
 import com.tesseracteditor.app.ui.components.ExportDialog
 import com.tesseracteditor.app.ui.components.InteractiveImageCanvas
 import com.tesseracteditor.app.ui.components.LanguageManagerDialog
@@ -89,6 +90,7 @@ fun EditorScreen(
     viewModel: EditorViewModel,
     onPickFromGallery: () -> Unit,
     onTakePhoto: () -> Unit,
+    onSaveToGallery: (ExportFormat) -> Unit,
     onShareImage: (Uri, String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -412,7 +414,7 @@ fun EditorScreen(
     if (showExportDialog) {
         ExportDialog(
             modifiedCount = state.modifiedCount,
-            onSaveToGallery = { fmt -> viewModel.saveImage(fmt) },
+            onSaveToGallery = { fmt -> onSaveToGallery(fmt) },
             onShare = { fmt -> viewModel.exportAndShare(fmt, onShareImage) },
             onDismiss = { showExportDialog = false }
         )

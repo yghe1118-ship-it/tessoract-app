@@ -37,4 +37,14 @@ class OcrResultProcessorTest {
         assertEquals("你好", processed[0].text)
         assertEquals(BoxRect(20f, 40f, 220f, 100f), processed[0].bounds)
     }
+
+    @Test
+    fun computeOcrTargetSizeUpscalesSmallScreenshotsAndDownscalesHugePhotos() {
+        // Small 720x320 mobile screenshot -> upscaled 2x to 1440x640 for crisp CJK/symbol OCR
+        assertEquals(1440 to 640, com.tesseracteditor.app.ocr.OcrEngine.computeOcrTargetSize(720, 320))
+        // Mid-size 1800x1200 -> kept as-is
+        assertEquals(1800 to 1200, com.tesseracteditor.app.ocr.OcrEngine.computeOcrTargetSize(1800, 1200))
+        // Huge 4400x2200 camera photo -> downscaled to 2200x1100
+        assertEquals(2200 to 1100, com.tesseracteditor.app.ocr.OcrEngine.computeOcrTargetSize(4400, 2200))
+    }
 }

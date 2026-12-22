@@ -20,7 +20,7 @@ data class LanguageSpec(
 /**
  * Manages Tesseract tessdata directory inside app private storage:
  * - Extracts bundled chi_sim / chi_tra / eng models from APK assets
- * - Downloads additional tessdata_fast language packs on demand from GitHub
+ * - Downloads additional tessdata_fast language packs on demand with multi-mirror fallback
  */
 class LanguageManager(private val context: Context) {
 
@@ -31,8 +31,11 @@ class LanguageManager(private val context: Context) {
         get() = File(tessRootDir, "tessdata")
 
     companion object {
-        private const val TESSDATA_BASE_URL =
+        private val TESSDATA_MIRRORS = listOf(
+            "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/",
+            "https://cdn.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/",
             "https://github.com/tesseract-ocr/tessdata_fast/raw/main/"
+        )
 
         val SUPPORTED_LANGUAGES: List<LanguageSpec> = listOf(
             LanguageSpec("chi_sim", "简体中文", "Simplified Chinese", 2.4f, isBundled = true),
@@ -60,13 +63,21 @@ class LanguageManager(private val context: Context) {
             val target = File(tessDataDir, fileName)
             if (target.exists() && target.length() > 100_000L) continue
             val temp = File(tessDataDir, "$fileName.tmp")
-            context.assets.open("tessdata/$fileName").use { input ->
-                FileOutputStream(temp).use { output ->
-                    input.copyTo(output, bufferSize = 32 * 1024)
+            try {
+                context.assets.open("tessdata/$fileName").use { input ->
+                    FileOutputStream(temp).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
                 }
+                if (target.exists()) target.delete()
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+            } catch (e: Exception) {
+                temp.delete()
+                throw e
             }
-            if (target.exists()) target.delete()
-            temp.renameTo(target)
         }
     }
 
@@ -105,50 +116,62 @@ class LanguageManager(private val context: Context) {
         }
         val target = File(tessDataDir, "$code.traineddata")
         val temp = File(tessDataDir, "$code.traineddata.tmp")
-        var connection: HttpURLConnection? = null
-        try {
-            val url = URL("$TESSDATA_BASE_URL$code.traineddata")
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "TesseractEditorAndroid/1.0")
-            }
-            val status = connection.responseCode
-            if (status !in 200..299) {
-                return@withContext Result.failure(IllegalStateException("HTTP $status"))
-            }
-            val totalBytes = connection.contentLengthLong.coerceAtLeast(1L)
-            var downloaded = 0L
-            connection.inputStream.use { input ->
-                FileOutputStream(temp).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0.02f, 0.99f))
+        var lastError: Exception = IllegalStateException("所有下载源均不可用")
+
+        for (baseUrl in TESSDATA_MIRRORS) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL("$baseUrl$code.traineddata")
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 25_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "TesseractEditorAndroid/1.0")
+                }
+                val status = connection.responseCode
+                if (status !in 200..299) {
+                    lastError = IllegalStateException("HTTP $status")
+                    continue
+                }
+                val totalBytes = connection.contentLengthLong.coerceAtLeast(1L)
+                var downloaded = 0L
+                var lastReported = 0f
+                connection.inputStream.use { input ->
+                    FileOutputStream(temp).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val pct = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0.02f, 0.99f)
+                            if (pct - lastReported >= 0.03f) {
+                                lastReported = pct
+                                onProgress(pct)
+                            }
+                        }
                     }
                 }
-            }
-            if (temp.length() < 10_000L) {
+                if (temp.length() < 10_000L) {
+                    temp.delete()
+                    lastError = IllegalStateException("下载文件不完整")
+                    continue
+                }
+                if (target.exists()) target.delete()
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+                onProgress(1f)
+                return@withContext Result.success(Unit)
+            } catch (e: Exception) {
                 temp.delete()
-                return@withContext Result.failure(IllegalStateException("下载文件不完整"))
+                lastError = e
+            } finally {
+                connection?.disconnect()
             }
-            if (target.exists()) target.delete()
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-            onProgress(1f)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            temp.delete()
-            Result.failure(e)
-        } finally {
-            connection?.disconnect()
         }
+        Result.failure(lastError)
     }
 
     fun deleteLanguage(code: String): Boolean {
