@@ -3,9 +3,13 @@ name: Build Android APK
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -29,8 +33,31 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
+      - name: Prepare named APK
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="v1.0.0"
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk "TesseractEditor-${TAG}.apk"
+          echo "APK_FILE=TesseractEditor-${TAG}.apk" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tesseract-editor-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: tesseract-editor-apk
+          path: ${{ env.APK_FILE }}
+
+      - name: Attach APK to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${APK_FILE}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${APK_FILE}" \
+              --title "${RELEASE_TAG} - Tesseract 改字 Android 离线图文编辑" \
+              --notes "Automated build of Tesseract 5 Android offline image text editor."
+          fi
