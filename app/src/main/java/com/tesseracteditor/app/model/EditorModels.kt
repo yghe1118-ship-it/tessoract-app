@@ -15,6 +15,12 @@ enum class TextAlignMode(val label: String) {
     RIGHT("右对齐")
 }
 
+enum class FontFamilyStyle(val label: String) {
+    SANS_SERIF("黑体"),
+    SERIF("宋体"),
+    MONOSPACE("等宽")
+}
+
 enum class OcrGranularity(val label: String) {
     LINE("按行识别"),
     WORD("按词识别")
@@ -66,6 +72,11 @@ data class EdgeColors(
     val dominant: Int
 )
 
+data class CustomFontInfo(
+    val name: String,
+    val filePath: String
+)
+
 data class EditableTextBlock(
     val id: String,
     val originalText: String,
@@ -78,8 +89,16 @@ data class EditableTextBlock(
     val eraseMode: EraseMode = EraseMode.SMART_INTERPOLATE,
     val backgroundColor: Int,
     val edgeColors: EdgeColors,
+    val backgroundNoiseStd: Float = 0f,
     val textColor: Int,
     val fontSizePx: Float,
+    val fontFamily: FontFamilyStyle = FontFamilyStyle.SANS_SERIF,
+    val customFontPath: String? = null,
+    val fontWeight: Int = 400, // Continuous CSS-style weight 100..900
+    val letterSpacingEm: Float = 0f,
+    val textScaleX: Float = 1f,
+    val textSoftnessPx: Float = 0.35f,
+    val textOpacity: Float = 1f,
     val autoFitText: Boolean = true,
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
@@ -87,6 +106,10 @@ data class EditableTextBlock(
 ) {
     val hasVisualEffect: Boolean
         get() = isCustom || isModified
+
+    /** Effective numeric weight reconciling legacy isBold toggle with continuous fontWeight. */
+    val effectiveWeight: Int
+        get() = if (isBold && fontWeight < 650) 700 else fontWeight.coerceIn(100, 900)
 }
 
 data class LanguagePack(

@@ -205,6 +205,14 @@ class OcrEngine(private val languageManager: LanguageManager) {
 
                 val blocks = processed.map { det ->
                     val sampled = ColorSampler.sampleBitmap(originalBitmap, det.bounds)
+                    val calibrated = com.tesseracteditor.app.imaging.ImageRenderer.calibrateTypographyToBox(
+                        sampleText = det.text,
+                        targetBox = det.bounds,
+                        family = sampled.estimatedFontFamily,
+                        customFontPath = null,
+                        weight = sampled.estimatedFontWeight,
+                        isItalic = sampled.estimatedItalic
+                    )
                     EditableTextBlock(
                         id = UUID.randomUUID().toString(),
                         originalText = det.text,
@@ -216,8 +224,16 @@ class OcrEngine(private val languageManager: LanguageManager) {
                         isModified = false,
                         backgroundColor = sampled.backgroundColor,
                         edgeColors = sampled.edgeColors,
+                        backgroundNoiseStd = sampled.backgroundNoiseStd,
                         textColor = sampled.textColor,
-                        fontSizePx = sampled.estimatedFontSizePx
+                        fontSizePx = calibrated.exactFontSizePx,
+                        fontFamily = sampled.estimatedFontFamily,
+                        fontWeight = sampled.estimatedFontWeight,
+                        letterSpacingEm = calibrated.letterSpacingEm,
+                        textScaleX = calibrated.textScaleX,
+                        textSoftnessPx = sampled.estimatedSoftnessPx,
+                        isBold = sampled.estimatedFontWeight >= 650,
+                        isItalic = sampled.estimatedItalic
                     )
                 }
 

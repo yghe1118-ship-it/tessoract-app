@@ -51,6 +51,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val fontPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCustomFont(uri)
+        }
+    }
+
     private val legacyWritePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -75,6 +83,7 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     onPickFromGallery = { launchGalleryPicker() },
                     onTakePhoto = { launchCameraCapture() },
+                    onImportCustomFont = { launchFontPicker() },
                     onSaveToGallery = { format -> handleSaveToGallery(format) },
                     onShareImage = { uri, mimeType ->
                         try {
@@ -90,6 +99,14 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    private fun launchFontPicker() {
+        try {
+            fontPickerLauncher.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showStatusMessage("未找到系统文件管理器以导入字体")
         }
     }
 

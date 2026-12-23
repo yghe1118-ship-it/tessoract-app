@@ -7,9 +7,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tesseracteditor.app.imaging.ColorSampler
 import com.tesseracteditor.app.imaging.ExportFormat
+import com.tesseracteditor.app.imaging.FontManager
 import com.tesseracteditor.app.imaging.ImageIO
 import com.tesseracteditor.app.imaging.ImageRenderer
 import com.tesseracteditor.app.model.BoxRect
+import com.tesseracteditor.app.model.CustomFontInfo
 import com.tesseracteditor.app.model.EditableTextBlock
 import com.tesseracteditor.app.model.EraseMode
 import com.tesseracteditor.app.model.LanguagePack
@@ -49,6 +51,7 @@ data class EditorUiState(
     val layoutMode: OcrLayoutMode = OcrLayoutMode.AUTO,
     val selectedLanguageCodes: Set<String> = setOf("chi_sim", "eng"),
     val languages: List<LanguagePack> = emptyList(),
+    val customFonts: List<CustomFontInfo> = emptyList(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val statusMessage: String? = null
@@ -81,6 +84,41 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         initializeModels()
+        refreshCustomFonts()
+    }
+
+    private fun refreshCustomFonts() {
+        val list = FontManager.listCustomFonts(getApplication())
+        _uiState.update { it.copy(customFonts = list) }
+    }
+
+    fun importCustomFont(uri: Uri) {
+        viewModelScope.launch {
+            val result = FontManager.importFontFromUri(getApplication(), uri)
+            result.onSuccess { font ->
+                refreshCustomFonts()
+                // If user is currently editing a block, apply the newly imported font immediately
+                val editId = _uiState.value.editingBlockId
+                if (editId != null) {
+                    val target = _uiState.value.blocks.firstOrNull { it.id == editId }
+                    if (target != null) {
+                        updateBlock(target.copy(customFontPath = font.filePath))
+                    }
+                }
+                _uiState.update { it.copy(statusMessage = "已导入字体：${font.name}") }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(statusMessage = "导入字体失败：${err.localizedMessage ?: "格式不支持"}")
+                }
+            }
+        }
+    }
+
+    fun deleteCustomFont(filePath: String) {
+        if (FontManager.deleteCustomFont(filePath)) {
+            refreshCustomFonts()
+            _uiState.update { it.copy(statusMessage = "已删除自定义字体") }
+        }
     }
 
     private fun initializeModels() {
@@ -277,6 +315,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val sampled = if (bitmap != null && !bitmap.isRecycled) {
                 ColorSampler.sampleBitmap(bitmap, target.originalBounds)
             } else null
+            val calibrated = if (sampled != null) {
+                ImageRenderer.calibrateTypographyToBox(
+                    sampleText = target.originalText,
+                    targetBox = target.originalBounds,
+                    family = sampled.estimatedFontFamily,
+                    customFontPath = null,
+                    weight = sampled.estimatedFontWeight,
+                    isItalic = sampled.estimatedItalic
+                )
+            } else null
 
             current.map {
                 if (it.id == id) {
@@ -287,11 +335,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         eraseMode = EraseMode.SMART_INTERPOLATE,
                         backgroundColor = sampled?.backgroundColor ?: it.backgroundColor,
                         edgeColors = sampled?.edgeColors ?: it.edgeColors,
+                        backgroundNoiseStd = sampled?.backgroundNoiseStd ?: it.backgroundNoiseStd,
                         textColor = sampled?.textColor ?: it.textColor,
-                        fontSizePx = sampled?.estimatedFontSizePx ?: it.fontSizePx,
+                        fontSizePx = calibrated?.exactFontSizePx ?: sampled?.estimatedFontSizePx ?: it.fontSizePx,
+                        fontFamily = sampled?.estimatedFontFamily ?: it.fontFamily,
+                        customFontPath = null,
+                        fontWeight = sampled?.estimatedFontWeight ?: 400,
+                        letterSpacingEm = calibrated?.letterSpacingEm ?: 0f,
+                        textScaleX = calibrated?.textScaleX ?: 1f,
+                        textSoftnessPx = sampled?.estimatedSoftnessPx ?: 0.35f,
+                        textOpacity = 1f,
                         autoFitText = true,
-                        isBold = false,
-                        isItalic = false
+                        isBold = (sampled?.estimatedFontWeight ?: 400) >= 650,
+                        isItalic = sampled?.estimatedItalic ?: false
                     )
                 } else it
             }

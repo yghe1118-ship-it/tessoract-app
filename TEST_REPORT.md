@@ -1,8 +1,8 @@
 # Tesseract 改字（Android）多轮深度测试与问题修正报告
 
-- **目标版本**：`v1.1.0`（`versionCode = 3`，正式 Release R8 优化版）
-- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 OCR 准确率实测基准、Release R8 混淆压缩与签名产物校验
-- **最终结论**：**31 / 31 项自动化测试全部通过，Android Lint 0 错误 / 0 代码与图标警告，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
+- **目标版本**：`v1.2.0`（`versionCode = 4`，自然排版融合 + R8 正式优化版）
+- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 OCR 准确率实测基准、排版高保真还原专项校验、Release R8 混淆压缩与签名产物校验
+- **最终结论**：**36 / 36 项自动化测试全部通过，Android Lint 0 错误 / 0 代码与图标警告，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
 
 ---
 
@@ -97,9 +97,24 @@
   - 新增 `ic_launcher_monochrome.xml` 与独立圆角矩形/圆形 `mipmap-xxhdpi` 图标，彻底消除全部 5 项 Android Lint 图标警告；
   - 开启 Release `isMinifyEnabled = true`、`isShrinkResources = true`，加固 `proguard-rules.pro` 显式保留 `TessBaseAPI$ProgressNotifier` 与原生 `onProgressValues` JNI 回调，经 `dexdump` 确认 10 个 Tesseract JNI 类全部完整留存，安装包体积由 56 MB 缩减至 **41 MB**。
 
+### 11. [高 / P1] `v1.2.0` 改后字体大小、粗细、字体类型与原图不符导致明显修改痕迹
+- **来源**：真机体验反馈 + 第 5 轮排版还原专项测试
+- **位置**：`ColorSampler.kt`、`ImageRenderer.kt`、`FontManager.kt`、`OcrEngine.kt`、`TextBlockEditSheet.kt`
+- **根因**：
+  1. 原字号按 `bounds.height * 0.80f` 估算，但 Android `Paint` 绘出的字形实体高度仅占 `textSize` 的 ~82%，导致改后文字比原字小 ~30% 且垂直基线错位；
+  2. 未分析原文字笔画粗细与横竖笔画比，默认全用常规黑体（400），无法匹配细体、中等（500）、半粗（600）、特粗（800/900）及宋体/等宽体；
+  3. 擦除块边缘较硬、缺少实拍背景颗粒噪点，矢量新字也过于锐利；且编辑时需反复关闭弹窗才能看对比效果。
+- **修正方案**：
+  - **1:1 实体字高与字距/字宽反解**：`ImageRenderer.calibrateTypographyToBox` 用 `Paint.getTextBounds` 反解出与原文字紧贴高度 1:1 匹配的精确 `textSize`，并根据原框宽高比自动推算 `letterSpacingEm` 与 `textScaleX`；单行重绘改为字形紧贴框垂直居中，消除基线偏移；
+  - **像素级字重（100–900）与黑体/宋体自动识别**：`ColorSampler` 统计框内笔画游程宽度估算连续字重（300–900），通过竖画/横画厚度比自动判别 **宋体（Serif）** 与 **黑体（Sans-Serif）**；Android 9+ 使用 `Typeface.create(base, weight, italic)` 原生连续字重，低版本及单字重自定义字体辅以亚像素圆角描边补偿；
+  - **自定义 `.ttf` / `.otf` 字体导入**：新增 `FontManager`，支持从手机存储导入任意同款字体文件并即时生效；
+  - **羽化 + 原图颗粒噪点融合**：擦除补丁启用边缘羽化并采样周围背景高频噪点标准差，在实拍/纸张噪点背景上叠加匹配微颗粒；重绘文字支持边缘柔化（`0–1.8 px`）与不透明度调节；
+  - **编辑面板顶部实时局部原图对比预览**：拖动任意字体/字号/粗细/字距滑块时，顶部即时渲染周围原图上下文对比图，并支持一键切换「对比原图」。
+- **回归验证**：新增 `TypographyMatchingAndroidTest`（5 项 Robolectric Native Skia 测试）全部通过，精确字号反解误差 `< 8%`（原公式误差约 -35%）。
+
 ---
 
-## 三、自动化测试用例清单（31 / 31 通过）
+## 三、自动化测试用例清单（36 / 36 通过）
 
 | 测试类 | 用例数 | 验证内容 | 结果 |
 | :--- | :---: | :--- | :---: |
@@ -107,19 +122,20 @@
 | `OcrResultProcessorTest` | 3 | 中英文/全角标点/数字混排空格清洗、坐标缩放与噪声过滤、小图放大/大图缩小目标尺寸计算 | PASS |
 | `EditorHistoryAndCanvasTest` | 2 | 撤销/重做历史栈与新修改清空重做栈、画布坐标双向变换与最小框体优先命中 | PASS |
 | `ImageIOTest` | 3 | 等比缩放目标尺寸与 2 的幂次采样率计算 | PASS |
-| `ImageIOAndroidIntegrationTest` | 9 | API 34 一次性流 PNG 加载、API 27 一次性流降级加载、EXIF 90° 自动旋转、4000×2000 大图缩放、损坏/空文件/无效 URI 容错、示例图生成、`FileProvider` 拍照与分享导出回环解码、API 28 存相册 | PASS |
+| `ImageIOAndroidIntegrationTest` | 9 | API 34/27 一次性流加载、EXIF 90° 自动旋转、4000×2000 大图缩放、损坏/空文件/无效 URI 容错、示例图生成、`FileProvider` 拍照与分享导出回环解码、API 28 存相册 | PASS |
 | `ImageRendererAndroidTest` | 3 | 原图不篡改校验 + 智能擦除纯清像素验证 + 纯色填充与蓝字渲染验证、拖拽移位后旧位擦除与新位绘制、0 尺寸边界防崩溃 | PASS |
 | `LanguageManagerAndroidTest` | 2 | APK 内置 3 份 `traineddata` 解压与内置防删/外置可删校验、损坏截断字库自动重解压自愈 | PASS |
 | `EditorViewModelAndroidTest` | 2 | `40×30` 极小图新增与极限拖边/缩放防崩溃、完整编辑/撤销/重做/还原/删自定义块状态机 | PASS |
 | `MainActivityAndClosedLoopTest` | 3 | `MainActivity` 接收外部 `ACTION_SEND` 分享图片生命周期、`clampPanOffset` 边界钳位、内置示例图深色横幅取色→擦除改字→导出全闭环 | PASS |
-| **合计** | **31** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ Activity 生命周期** | **31 / 31 PASS** |
+| `TypographyMatchingAndroidTest` | 5 | 1:1 实体字高精确反解（误差 <8%）、字重单调性与宋体/黑体笔画比判别、平滑渐变 vs 噪点照片区分、局部对比预览裁剪、真实 `.ttf` 自定义字体导入与非法扩展名拦截 | PASS |
+| **合计** | **36** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ 排版高保真还原** | **36 / 36 PASS** |
 
 ---
 
 ## 四、Release 正式包产物校验记录
 
-- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.1.0-release.apk`）
+- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.2.0-release.apk`）
 - **包体积**：`41 MB`（含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
 - **签名验证（`apksigner verify --verbose`）**：`Verifies`（APK Signature Scheme v2: `true`，`Number of signers: 1`）
-- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='3'`，`versionName='1.1.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
+- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='4'`，`versionName='1.2.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
 - **混淆后 JNI 留存校验（`dexdump`）**：`TessBaseAPI`、`ResultIterator`、`PageIterator`、`ProgressNotifier`、`ProgressValues`、`PageSegMode`、`PageIteratorLevel`、`OcrEngineMode` 全部完整保留

@@ -90,6 +90,7 @@ fun EditorScreen(
     viewModel: EditorViewModel,
     onPickFromGallery: () -> Unit,
     onTakePhoto: () -> Unit,
+    onImportCustomFont: () -> Unit,
     onSaveToGallery: (ExportFormat) -> Unit,
     onShareImage: (Uri, String) -> Unit
 ) {
@@ -384,6 +385,9 @@ fun EditorScreen(
     if (editingBlock != null) {
         TextBlockEditSheet(
             block = editingBlock,
+            originalBitmap = state.originalBitmap,
+            customFonts = state.customFonts,
+            onImportCustomFont = onImportCustomFont,
             onApply = { updated -> viewModel.updateBlock(updated) },
             onResetOrDelete = { viewModel.resetBlockToOriginal(editingBlock.id) },
             onDismiss = { viewModel.closeEditorSheet() }
