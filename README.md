@@ -68,3 +68,12 @@ Requirements: JDK 17+, Android SDK (API 35), Gradle 8.8+.
 ```
 
 The Release APK is output to `app/build/outputs/apk/release/app-release.apk`. See [TEST_REPORT.md](./TEST_REPORT.md) for the full 6-round testing, bug-fix, and verification report.
+
+### Permanent Release Signing (GitHub Actions)
+
+Configure the following 4 repository secrets under **Settings → Secrets and variables → Actions** so every release is signed with your permanent v2/v3 certificate (supporting seamless in-place upgrades):
+
+- `ANDROID_KEYSTORE_BASE64`: Base64-encoded `.jks` / `.p12` keystore
+- `ANDROID_KEYSTORE_PASSWORD`: Keystore password
+- `ANDROID_KEY_ALIAS`: Key alias
+- `ANDROID_KEY_PASSWORD`: Key password

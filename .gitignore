@@ -9,4 +9,5 @@ captures/
 .cxx/
 *.keystore
 *.jks
+*.p12
 .kotlin/

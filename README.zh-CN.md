@@ -68,3 +68,12 @@
 ```
 
 编译产物位于 `app/build/outputs/apk/release/app-release.apk`。详细的六轮自动化测试与问题修正记录请见 [TEST_REPORT.md](./TEST_REPORT.md)。
+
+### 固定正式版签名配置（GitHub Actions）
+
+在仓库的 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secret，后续每个 Release 都会自动使用同一份正式 v2/v3 证书签名（消除调试签名警告，且支持后续版本直接覆盖升级）：
+
+- `ANDROID_KEYSTORE_BASE64`：Base64 编码后的 `.jks` / `.p12` 密钥库内容
+- `ANDROID_KEYSTORE_PASSWORD`：密钥库密码
+- `ANDROID_KEY_ALIAS`：密钥别名
+- `ANDROID_KEY_PASSWORD`：密钥密码

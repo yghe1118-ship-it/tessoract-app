@@ -21,12 +21,46 @@ android {
         }
     }
 
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        ?: project.findProperty("ANDROID_KEYSTORE_PATH")?.toString()
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        ?: project.findProperty("ANDROID_KEYSTORE_PASSWORD")?.toString()
+    val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+        ?: project.findProperty("ANDROID_KEY_ALIAS")?.toString()
+    val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        ?: project.findProperty("ANDROID_KEY_PASSWORD")?.toString()
+
+    val hasReleaseKeystore = !keystorePath.isNullOrBlank() &&
+        !keystorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank() &&
+        file(keystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Use debug keystore fallback so GitHub Release APKs are immediately installable on devices
-            signingConfig = signingConfigs.getByName("debug")
+            // Use permanent Release keystore when configured (CI Secrets or local env/gradle.properties);
+            // fall back to debug keystore for unconfigured local builds so PR checks never break.
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
