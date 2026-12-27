@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
@@ -26,11 +28,13 @@ import androidx.compose.material.icons.filled.AddBox
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
@@ -70,11 +74,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tesseracteditor.app.imaging.ExportFormat
+import com.tesseracteditor.app.ui.components.DocumentScanStudio
 import com.tesseracteditor.app.ui.components.ExportDialog
 import com.tesseracteditor.app.ui.components.InteractiveImageCanvas
 import com.tesseracteditor.app.ui.components.LanguageManagerDialog
 import com.tesseracteditor.app.ui.components.OcrSettingsDialog
+import com.tesseracteditor.app.ui.components.RescanConfirmDialog
 import com.tesseracteditor.app.ui.components.TextBlockEditSheet
+import com.tesseracteditor.app.ui.theme.AccentAmber
 import com.tesseracteditor.app.ui.theme.AccentCyan
 import com.tesseracteditor.app.ui.theme.AccentGreen
 import com.tesseracteditor.app.ui.theme.StudioBackground
@@ -100,6 +107,15 @@ fun EditorScreen(
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var pendingRescanAction by remember { mutableStateOf<((keepModified: Boolean) -> Unit)?>(null) }
+
+    fun requestRescan(action: (keepModified: Boolean) -> Unit) {
+        if (state.modifiedCount > 0) {
+            pendingRescanAction = action
+        } else {
+            action(false)
+        }
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -107,6 +123,25 @@ fun EditorScreen(
             snackbarHostState.showSnackbar(msg)
             viewModel.clearStatusMessage()
         }
+    }
+
+    // Full-screen CamScanner-style Document Scan & Filter Studio
+    val rawForScan = state.rawImportedBitmap ?: state.originalBitmap
+    if (state.isScanStudioOpen && rawForScan != null && !rawForScan.isRecycled) {
+        DocumentScanStudio(
+            rawBitmap = rawForScan,
+            initialQuad = state.scanQuad,
+            initialFilter = state.scanFilterMode,
+            initialBrightness = state.scanBrightness,
+            initialContrast = state.scanContrast,
+            isApplying = state.isApplyingScan,
+            onRotate90 = { viewModel.rotateRawImage90InScanStudio() },
+            onApply = { quad, filter, brightness, contrast ->
+                viewModel.applyDocumentScan(quad, filter, brightness, contrast)
+            },
+            onCancel = { viewModel.closeDocumentScanStudio() }
+        )
+        return
     }
 
     Scaffold(
@@ -180,7 +215,7 @@ fun EditorScreen(
                         ) {
                             Icon(
                                 Icons.Default.Save,
-                                contentDescription = "导出图片",
+                                contentDescription = "导出图片或PDF",
                                 tint = AccentGreen
                             )
                         }
@@ -196,12 +231,15 @@ fun EditorScreen(
             if (state.originalBitmap != null) {
                 EditorBottomBar(
                     showOcrBoxes = state.showOcrBoxes,
+                    isRoiDrawMode = state.isRoiDrawMode,
                     isComparingOriginal = state.isComparingOriginal,
                     isScanning = state.isScanning,
-                    onRescan = { viewModel.runOcr() },
+                    onOpenScanStudio = { viewModel.openDocumentScanStudio() },
+                    onToggleRoiMode = { viewModel.toggleRoiDrawMode() },
                     onAddText = { viewModel.addCustomTextBlock() },
                     onToggleBoxes = { viewModel.toggleShowOcrBoxes() },
                     onComparingChange = { viewModel.setComparingOriginal(it) },
+                    onRescan = { requestRescan { keep -> viewModel.runOcr(keepModifiedBlocks = keep) } },
                     onOpenSettings = { showSettingsDialog = true }
                 )
             }
@@ -231,6 +269,8 @@ fun EditorScreen(
                     blocks = state.blocks,
                     selectedBlockId = state.selectedBlockId,
                     showOcrBoxes = state.showOcrBoxes && !state.isComparingOriginal,
+                    isRoiDrawMode = state.isRoiDrawMode && !state.isComparingOriginal,
+                    onRoiDrawn = { roiBox -> viewModel.recognizeRegionAndEdit(roiBox) },
                     onBlockTapped = { block ->
                         viewModel.selectBlock(block.id, openEditor = true)
                     },
@@ -243,7 +283,7 @@ fun EditorScreen(
                     onEndBoxGesture = { viewModel.endBoxGesture() }
                 )
 
-                // Top status pill for compare mode or selected block quick action
+                // Top status pill for ROI draw mode, compare mode, or selected block quick action
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -251,6 +291,33 @@ fun EditorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    AnimatedVisibility(visible = state.isRoiDrawMode && !state.isComparingOriginal) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.Black.copy(alpha = 0.82f),
+                            border = BorderStroke(1.dp, AccentAmber)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "框选模式：单指框住任意文字区域即可局部识别并改字",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AccentAmber
+                                )
+                                Text(
+                                    text = "退出",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { viewModel.toggleRoiDrawMode() }
+                                )
+                            }
+                        }
+                    }
+
                     AnimatedVisibility(visible = state.isComparingOriginal) {
                         Surface(
                             shape = RoundedCornerShape(20.dp),
@@ -268,7 +335,7 @@ fun EditorScreen(
 
                     val selected = state.selectedBlock
                     AnimatedVisibility(
-                        visible = selected != null && !state.isComparingOriginal && !state.isScanning
+                        visible = selected != null && !state.isComparingOriginal && !state.isScanning && !state.isRoiDrawMode
                     ) {
                         if (selected != null) {
                             Surface(
@@ -343,7 +410,7 @@ fun EditorScreen(
                                 color = AccentCyan
                             )
                             Text(
-                                text = "语言：${state.selectedLanguageCodes.joinToString(" + ")} · ${state.granularity.label}",
+                                text = "语言：${state.selectedLanguageCodes.joinToString(" + ")} · ${state.layoutMode.label}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -372,7 +439,7 @@ fun EditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                            Text("正在高清合成导出图片…")
+                            Text("正在高清合成导出文件…")
                         }
                     }
                 }
@@ -401,7 +468,9 @@ fun EditorScreen(
             onDownload = { viewModel.downloadLanguage(it) },
             onDelete = { viewModel.deleteLanguage(it) },
             onDismiss = { showLanguageDialog = false },
-            onRescanWithSelected = { viewModel.runOcr() },
+            onRescanWithSelected = {
+                requestRescan { keep -> viewModel.runOcr(keepModifiedBlocks = keep) }
+            },
             hasImage = state.originalBitmap != null
         )
     }
@@ -410,8 +479,28 @@ fun EditorScreen(
         OcrSettingsDialog(
             granularity = state.granularity,
             layoutMode = state.layoutMode,
-            onApply = { g, l, rescan -> viewModel.updateOcrSettings(g, l, rescan) },
+            onApply = { g, l ->
+                requestRescan { keep ->
+                    viewModel.updateOcrSettings(g, l, rescan = true, keepModifiedBlocks = keep)
+                }
+            },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    val pendingAction = pendingRescanAction
+    if (pendingAction != null) {
+        RescanConfirmDialog(
+            modifiedCount = state.modifiedCount,
+            onKeepModifiedAndRescan = {
+                pendingRescanAction = null
+                pendingAction(true)
+            },
+            onDiscardAndRescan = {
+                pendingRescanAction = null
+                pendingAction(false)
+            },
+            onDismiss = { pendingRescanAction = null }
         )
     }
 
@@ -458,18 +547,18 @@ private fun WelcomeEmptyState(
         Spacer(Modifier.height(20.dp))
 
         Text(
-            text = "离线识别 · 原图直接改字",
+            text = "扫描增强 · 原图直接改字",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "基于 Tesseract 5.5 开源 OCR 引擎，内置简/繁中文与英文离线字库。点击识别出的文字框即可智能擦除原背景并重绘新文字。",
+            text = "内置类扫描全能王文档拉正与 6 大去阴影/去红章滤镜，结合 Tesseract 5.5 离线 OCR 与 1:1 自然排版还原，支持高清导出图片与 PDF。",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary
         )
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(22.dp))
 
         Card(
             colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -480,13 +569,13 @@ private fun WelcomeEmptyState(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                FeatureRow("1. 自动定位文字", "精准获取每行/每词坐标，并自动吸取背景与字体颜色")
-                FeatureRow("2. 智能擦除与重绘", "平滑过渡擦除原文字，支持调字号、颜色、对齐与拖拽移位")
-                FeatureRow("3. 100% 本地隐私安全", "识别与修图全程在手机本地运行，并支持按需下载多语种")
+                FeatureRow("1. 文档扫描与去阴影", "斜拍四角透视拉正、一键去红章/黑白扫描，长截图 100% 无损分片识别")
+                FeatureRow("2. 局部框选与无痕改字", "智能拆表格列、手指框选任意局部改字，1:1 匹配字号/粗细/字体/旋转角")
+                FeatureRow("3. 100% 本地离线导出 PDF", "全程隐私不上云，支持高清 PNG/JPEG 与标准 A4 PDF 一键保存分享")
             }
         }
 
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(26.dp))
 
         if (isInitializingModels) {
             Row(
@@ -524,7 +613,7 @@ private fun WelcomeEmptyState(
                 ) {
                     Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("拍照识别")
+                    Text("拍照扫描")
                 }
 
                 FilledTonalButton(
@@ -554,12 +643,15 @@ private fun FeatureRow(title: String, desc: String) {
 @Composable
 private fun EditorBottomBar(
     showOcrBoxes: Boolean,
+    isRoiDrawMode: Boolean,
     isComparingOriginal: Boolean,
     isScanning: Boolean,
-    onRescan: () -> Unit,
+    onOpenScanStudio: () -> Unit,
+    onToggleRoiMode: () -> Unit,
     onAddText: () -> Unit,
     onToggleBoxes: () -> Unit,
     onComparingChange: (Boolean) -> Unit,
+    onRescan: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Surface(
@@ -570,15 +662,24 @@ private fun EditorBottomBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             BottomActionItem(
-                icon = Icons.Default.Refresh,
-                label = "重识别",
+                icon = Icons.Default.CropFree,
+                label = "扫描增强",
                 enabled = !isScanning,
-                onClick = onRescan
+                onClick = onOpenScanStudio
+            )
+            BottomActionItem(
+                icon = Icons.Default.SelectAll,
+                label = "框选改字",
+                highlighted = isRoiDrawMode,
+                highlightColor = AccentAmber,
+                enabled = !isScanning,
+                onClick = onToggleRoiMode
             )
             BottomActionItem(
                 icon = Icons.Default.AddBox,
@@ -593,7 +694,6 @@ private fun EditorBottomBar(
                 enabled = !isScanning,
                 onClick = onToggleBoxes
             )
-            // Press-and-hold compare original button
             Column(
                 modifier = Modifier
                     .pointerInput(Unit) {
@@ -622,6 +722,12 @@ private fun EditorBottomBar(
                 )
             }
             BottomActionItem(
+                icon = Icons.Default.Refresh,
+                label = "重识别",
+                enabled = !isScanning,
+                onClick = onRescan
+            )
+            BottomActionItem(
                 icon = Icons.Default.Tune,
                 label = "设置",
                 enabled = !isScanning,
@@ -636,6 +742,7 @@ private fun BottomActionItem(
     icon: ImageVector,
     label: String,
     highlighted: Boolean = false,
+    highlightColor: Color = AccentCyan,
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
@@ -650,7 +757,7 @@ private fun BottomActionItem(
             contentDescription = label,
             tint = when {
                 !enabled -> TextSecondary.copy(alpha = 0.4f)
-                highlighted -> AccentCyan
+                highlighted -> highlightColor
                 else -> TextPrimary
             },
             modifier = Modifier.size(22.dp)
@@ -659,7 +766,7 @@ private fun BottomActionItem(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (highlighted) AccentCyan else TextSecondary
+            color = if (highlighted) highlightColor else TextSecondary
         )
     }
 }

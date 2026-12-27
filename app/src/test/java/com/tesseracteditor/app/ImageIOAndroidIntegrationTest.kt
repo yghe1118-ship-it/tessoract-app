@@ -167,14 +167,15 @@ class ImageIOAndroidIntegrationTest {
     @Test
     @Config(sdk = [27])
     fun downscalesOversizedImageWithinMaxEdge() = runBlocking {
-        val file = writeTestBitmapFile("huge.png", 4000, 2000, Bitmap.CompressFormat.PNG, Color.YELLOW)
+        // 4800x3600 (17.28 MP) exceeds 12 MP budget and should downscale cleanly
+        val file = writeTestBitmapFile("huge.png", 4800, 3600, Bitmap.CompressFormat.PNG, Color.YELLOW)
         val uri = FakeGalleryContentProvider.registerFile("huge.png", file)
 
         val result = ImageIO.loadBitmapFromUri(context, uri)
         assertTrue("Huge image load failed: ${result.exceptionOrNull()}", result.isSuccess)
         val bmp = result.getOrThrow()
-        assertTrue("Expected width <= 3200, got ${bmp.width}", bmp.width <= 3200)
-        assertTrue("Expected height <= 3200, got ${bmp.height}", bmp.height <= 3200)
+        val totalPixels = bmp.width.toLong() * bmp.height.toLong()
+        assertTrue("Expected total pixels <= 12MP, got $totalPixels", totalPixels <= 12_000_000L)
     }
 
     @Test

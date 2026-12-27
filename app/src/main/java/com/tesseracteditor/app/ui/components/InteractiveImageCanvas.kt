@@ -25,16 +25,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.tesseracteditor.app.model.BoxRect
 import com.tesseracteditor.app.model.EditableTextBlock
+import com.tesseracteditor.app.ui.theme.AccentAmber
 import com.tesseracteditor.app.ui.theme.AccentCyan
 import com.tesseracteditor.app.ui.theme.AccentGreen
 import com.tesseracteditor.app.ui.theme.StudioBackground
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -44,7 +48,8 @@ private enum class ActiveDragMode {
     NONE,
     PAN_CANVAS,
     MOVE_SELECTED_BOX,
-    RESIZE_SELECTED_BOX
+    RESIZE_SELECTED_BOX,
+    DRAW_ROI_BOX
 }
 
 data class CanvasTransform(
@@ -117,6 +122,8 @@ fun InteractiveImageCanvas(
     blocks: List<EditableTextBlock>,
     selectedBlockId: String?,
     showOcrBoxes: Boolean,
+    isRoiDrawMode: Boolean = false,
+    onRoiDrawn: (BoxRect) -> Unit = {},
     onBlockTapped: (EditableTextBlock) -> Unit,
     onEmptyTapped: () -> Unit,
     onBeginBoxGesture: () -> Unit,
@@ -131,6 +138,10 @@ fun InteractiveImageCanvas(
     var lastTapTimeMs by remember { mutableStateOf(0L) }
     var lastTapPos by remember { mutableStateOf(Offset.Zero) }
 
+    // Live screen-space ROI rectangle while user is drawing with one finger
+    var activeRoiStartScreen by remember { mutableStateOf<Offset?>(null) }
+    var activeRoiEndScreen by remember { mutableStateOf<Offset?>(null) }
+
     LaunchedEffect(bitmap.width, bitmap.height) {
         userScale = 1f
         userOffset = Offset.Zero
@@ -140,6 +151,8 @@ fun InteractiveImageCanvas(
     val latestBlocks by rememberUpdatedState(blocks)
     val latestSelectedId by rememberUpdatedState(selectedBlockId)
     val latestShowBoxes by rememberUpdatedState(showOcrBoxes)
+    val latestRoiMode by rememberUpdatedState(isRoiDrawMode)
+    val latestOnRoiDrawn by rememberUpdatedState(onRoiDrawn)
 
     val transform = computeCanvasTransform(
         canvasWidth = canvasSize.width.toFloat(),
@@ -172,27 +185,33 @@ fun InteractiveImageCanvas(
                     var prevPointerCount = 1
 
                     val currentTransform = latestTransform
-                    val selectedBlock = latestBlocks.firstOrNull { it.id == latestSelectedId }
 
-                    if (latestShowBoxes && selectedBlock != null) {
-                        val bottomRightScreen = currentTransform.imageToScreen(
-                            selectedBlock.bounds.right,
-                            selectedBlock.bounds.bottom
-                        )
-                        val distToHandle = hypot(
-                            (startScreenPos.x - bottomRightScreen.x).toDouble(),
-                            (startScreenPos.y - bottomRightScreen.y).toDouble()
-                        ).toFloat()
+                    if (latestRoiMode) {
+                        dragMode = ActiveDragMode.DRAW_ROI_BOX
+                        activeRoiStartScreen = startScreenPos
+                        activeRoiEndScreen = startScreenPos
+                    } else {
+                        val selectedBlock = latestBlocks.firstOrNull { it.id == latestSelectedId }
+                        if (latestShowBoxes && selectedBlock != null) {
+                            val bottomRightScreen = currentTransform.imageToScreen(
+                                selectedBlock.bounds.right,
+                                selectedBlock.bounds.bottom
+                            )
+                            val distToHandle = hypot(
+                                (startScreenPos.x - bottomRightScreen.x).toDouble(),
+                                (startScreenPos.y - bottomRightScreen.y).toDouble()
+                            ).toFloat()
 
-                        if (distToHandle <= handleRadiusPx) {
-                            dragMode = ActiveDragMode.RESIZE_SELECTED_BOX
-                            onBeginBoxGesture()
-                        } else {
-                            val imgPt = currentTransform.screenToImage(startScreenPos)
-                            val boxSlop = 8f / currentTransform.displayScale
-                            if (selectedBlock.bounds.contains(imgPt.x, imgPt.y, slop = boxSlop)) {
-                                dragMode = ActiveDragMode.MOVE_SELECTED_BOX
+                            if (distToHandle <= handleRadiusPx) {
+                                dragMode = ActiveDragMode.RESIZE_SELECTED_BOX
                                 onBeginBoxGesture()
+                            } else {
+                                val imgPt = currentTransform.screenToImage(startScreenPos)
+                                val boxSlop = 8f / currentTransform.displayScale
+                                if (selectedBlock.bounds.contains(imgPt.x, imgPt.y, slop = boxSlop)) {
+                                    dragMode = ActiveDragMode.MOVE_SELECTED_BOX
+                                    onBeginBoxGesture()
+                                }
                             }
                         }
                     }
@@ -207,6 +226,10 @@ fun InteractiveImageCanvas(
                                 dragMode == ActiveDragMode.RESIZE_SELECTED_BOX
                             ) {
                                 onEndBoxGesture()
+                            }
+                            if (dragMode == ActiveDragMode.DRAW_ROI_BOX) {
+                                activeRoiStartScreen = null
+                                activeRoiEndScreen = null
                             }
                             hadMultiTouch = true
                             prevPointerCount = pressedChanges.size
@@ -227,7 +250,6 @@ fun InteractiveImageCanvas(
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         } else {
                             val change = pressedChanges.first()
-                            // Re-anchor smoothly when transitioning from 2 fingers back to 1 finger
                             if (prevPointerCount >= 2) {
                                 lastSinglePos = change.position
                                 prevPointerCount = 1
@@ -237,7 +259,10 @@ fun InteractiveImageCanvas(
                             lastSinglePos = change.position
                             movedDistance += hypot(delta.x, delta.y)
 
-                            if (movedDistance > touchSlopPx) {
+                            if (dragMode == ActiveDragMode.DRAW_ROI_BOX) {
+                                activeRoiEndScreen = change.position
+                                change.consume()
+                            } else if (movedDistance > touchSlopPx) {
                                 val t = latestTransform
                                 when (dragMode) {
                                     ActiveDragMode.MOVE_SELECTED_BOX -> {
@@ -266,9 +291,30 @@ fun InteractiveImageCanvas(
                                         )
                                         change.consume()
                                     }
+                                    ActiveDragMode.DRAW_ROI_BOX -> Unit
                                 }
                             }
                         }
+                    }
+
+                    if (dragMode == ActiveDragMode.DRAW_ROI_BOX) {
+                        val s = activeRoiStartScreen
+                        val e = activeRoiEndScreen
+                        activeRoiStartScreen = null
+                        activeRoiEndScreen = null
+                        if (s != null && e != null && hypot(e.x - s.x, e.y - s.y) > touchSlopPx) {
+                            val t = latestTransform
+                            val p1 = t.screenToImage(s)
+                            val p2 = t.screenToImage(e)
+                            val box = BoxRect(
+                                left = min(p1.x, p2.x),
+                                top = min(p1.y, p2.y),
+                                right = max(p1.x, p2.x),
+                                bottom = max(p1.y, p2.y)
+                            ).clampTo(bitmap.width.toFloat(), bitmap.height.toFloat())
+                            latestOnRoiDrawn(box)
+                        }
+                        return@awaitEachGesture
                     }
 
                     if (dragMode == ActiveDragMode.MOVE_SELECTED_BOX ||
@@ -329,63 +375,98 @@ fun InteractiveImageCanvas(
                 dstSize = dstSize
             )
 
-            if (!showOcrBoxes) return@Canvas
-
             val dashedEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
 
-            for (block in blocks) {
-                val isSelected = block.id == selectedBlockId
-                val topLeft = t.imageToScreen(block.bounds.left, block.bounds.top)
-                val bottomRight = t.imageToScreen(block.bounds.right, block.bounds.bottom)
-                val rectSize = Size(
-                    (bottomRight.x - topLeft.x).coerceAtLeast(4f),
-                    (bottomRight.y - topLeft.y).coerceAtLeast(4f)
-                )
-
-                val strokeColor = when {
-                    isSelected -> AccentCyan
-                    block.hasVisualEffect -> AccentGreen
-                    else -> AccentCyan.copy(alpha = 0.65f)
-                }
-
-                val fillColor = when {
-                    isSelected -> AccentCyan.copy(alpha = 0.14f)
-                    block.hasVisualEffect -> AccentGreen.copy(alpha = 0.08f)
-                    else -> Color.Transparent
-                }
-
-                if (fillColor != Color.Transparent) {
-                    drawRoundRect(
-                        color = fillColor,
-                        topLeft = topLeft,
-                        size = rectSize,
-                        cornerRadius = CornerRadius(4.dp.toPx())
+            if (showOcrBoxes) {
+                for (block in blocks) {
+                    val isSelected = block.id == selectedBlockId
+                    val topLeft = t.imageToScreen(block.bounds.left, block.bounds.top)
+                    val bottomRight = t.imageToScreen(block.bounds.right, block.bounds.bottom)
+                    val rectSize = Size(
+                        (bottomRight.x - topLeft.x).coerceAtLeast(4f),
+                        (bottomRight.y - topLeft.y).coerceAtLeast(4f)
                     )
-                }
+                    val pivot = Offset(
+                        (topLeft.x + bottomRight.x) * 0.5f,
+                        (topLeft.y + bottomRight.y) * 0.5f
+                    )
 
+                    val strokeColor = when {
+                        isSelected -> AccentCyan
+                        block.hasVisualEffect -> AccentGreen
+                        else -> AccentCyan.copy(alpha = 0.65f)
+                    }
+
+                    val fillColor = when {
+                        isSelected -> AccentCyan.copy(alpha = 0.14f)
+                        block.hasVisualEffect -> AccentGreen.copy(alpha = 0.08f)
+                        else -> Color.Transparent
+                    }
+
+                    val drawOverlay = {
+                        if (fillColor != Color.Transparent) {
+                            drawRoundRect(
+                                color = fillColor,
+                                topLeft = topLeft,
+                                size = rectSize,
+                                cornerRadius = CornerRadius(4.dp.toPx())
+                            )
+                        }
+
+                        drawRoundRect(
+                            color = strokeColor,
+                            topLeft = topLeft,
+                            size = rectSize,
+                            cornerRadius = CornerRadius(4.dp.toPx()),
+                            style = Stroke(
+                                width = if (isSelected) 2.5.dp.toPx() else 1.3.dp.toPx(),
+                                pathEffect = if (!isSelected && !block.hasVisualEffect) dashedEffect else null
+                            )
+                        )
+
+                        if (isSelected) {
+                            drawCircle(
+                                color = Color.White,
+                                radius = 8.dp.toPx(),
+                                center = bottomRight
+                            )
+                            drawCircle(
+                                color = AccentCyan,
+                                radius = 6.dp.toPx(),
+                                center = bottomRight
+                            )
+                        }
+                    }
+
+                    if (abs(block.rotationDeg) > 0.1f) {
+                        rotate(degrees = block.rotationDeg, pivot = pivot) {
+                            drawOverlay()
+                        }
+                    } else {
+                        drawOverlay()
+                    }
+                }
+            }
+
+            // Draw live ROI box while user is dragging in ROI mode
+            val roiS = activeRoiStartScreen
+            val roiE = activeRoiEndScreen
+            if (roiS != null && roiE != null) {
+                val tl = Offset(min(roiS.x, roiE.x), min(roiS.y, roiE.y))
+                val sz = Size(abs(roiE.x - roiS.x), abs(roiE.y - roiS.y))
                 drawRoundRect(
-                    color = strokeColor,
-                    topLeft = topLeft,
-                    size = rectSize,
-                    cornerRadius = CornerRadius(4.dp.toPx()),
-                    style = Stroke(
-                        width = if (isSelected) 2.5.dp.toPx() else 1.3.dp.toPx(),
-                        pathEffect = if (!isSelected && !block.hasVisualEffect) dashedEffect else null
-                    )
+                    color = AccentAmber.copy(alpha = 0.18f),
+                    topLeft = tl,
+                    size = sz,
+                    cornerRadius = CornerRadius(6.dp.toPx())
                 )
-
-                if (isSelected) {
-                    drawCircle(
-                        color = Color.White,
-                        radius = 8.dp.toPx(),
-                        center = bottomRight
-                    )
-                    drawCircle(
-                        color = AccentCyan,
-                        radius = 6.dp.toPx(),
-                        center = bottomRight
-                    )
-                }
+                drawRoundRect(
+                    color = AccentAmber,
+                    topLeft = tl,
+                    size = sz,
+                    cornerRadius = CornerRadius(6.dp.toPx()),
+                    style = Stroke(width = 2.5.dp.toPx(), pathEffect = dashedEffect)
+                )
             }
         }
     }

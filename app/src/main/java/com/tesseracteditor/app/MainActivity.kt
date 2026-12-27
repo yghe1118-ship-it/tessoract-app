@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     ) { success ->
         val uri = pendingCameraUri
         if (success && uri != null) {
-            viewModel.loadImageFromUri(uri)
+            viewModel.loadImageFromUri(uri, openScanStudioFirst = true)
         }
     }
 

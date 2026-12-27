@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
 import androidx.compose.material.icons.automirrored.filled.FormatAlignRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
@@ -66,8 +68,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.tesseracteditor.app.imaging.ImageRenderer
 import com.tesseracteditor.app.model.CustomFontInfo
@@ -75,6 +80,7 @@ import com.tesseracteditor.app.model.EditableTextBlock
 import com.tesseracteditor.app.model.EraseMode
 import com.tesseracteditor.app.model.FontFamilyStyle
 import com.tesseracteditor.app.model.TextAlignMode
+import com.tesseracteditor.app.ui.theme.AccentAmber
 import com.tesseracteditor.app.ui.theme.AccentCyan
 import com.tesseracteditor.app.ui.theme.StudioBackground
 import com.tesseracteditor.app.ui.theme.StudioBorder
@@ -83,8 +89,17 @@ import com.tesseracteditor.app.ui.theme.StudioSurfaceElevated
 import com.tesseracteditor.app.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+private enum class EyedropperTarget {
+    NONE,
+    TEXT_COLOR,
+    BG_COLOR
+}
 
 private val PRESET_TEXT_COLORS = listOf(
     0xFF0F172A.toInt(), // Slate 900
@@ -120,6 +135,9 @@ private fun weightLabel(weight: Int): String = when {
     else -> "极粗 ($weight)"
 }
 
+private fun formatHexColor(argb: Int): String =
+    String.format(Locale.US, "#%06X", argb and 0x00FFFFFF)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextBlockEditSheet(
@@ -143,6 +161,7 @@ fun TextBlockEditSheet(
     var fontWeight by remember(block.id) { mutableIntStateOf(block.effectiveWeight) }
     var letterSpacingEm by remember(block.id) { mutableFloatStateOf(block.letterSpacingEm) }
     var textScaleX by remember(block.id) { mutableFloatStateOf(block.textScaleX) }
+    var rotationDeg by remember(block.id) { mutableFloatStateOf(block.rotationDeg) }
     var textSoftnessPx by remember(block.id) { mutableFloatStateOf(block.textSoftnessPx) }
     var textOpacity by remember(block.id) { mutableFloatStateOf(block.textOpacity) }
     var autoFit by remember(block.id) { mutableStateOf(block.autoFitText) }
@@ -151,7 +170,9 @@ fun TextBlockEditSheet(
 
     var showAdvancedTypography by remember(block.id) { mutableStateOf(false) }
     var previewOriginalOnly by remember(block.id) { mutableStateOf(false) }
-    var previewBitmap by remember(block.id) { mutableStateOf<Bitmap?>(null) }
+    var eyedropperTarget by remember(block.id) { mutableStateOf(EyedropperTarget.NONE) }
+    var previewResult by remember(block.id) { mutableStateOf<ImageRenderer.CropPreviewResult?>(null) }
+    var previewContainerSize by remember { mutableStateOf(IntSize.Zero) }
 
     val draftBlock = block.copy(
         editedText = editedText,
@@ -164,6 +185,7 @@ fun TextBlockEditSheet(
         fontWeight = fontWeight,
         letterSpacingEm = letterSpacingEm,
         textScaleX = textScaleX,
+        rotationDeg = rotationDeg,
         textSoftnessPx = textSoftnessPx,
         textOpacity = textOpacity,
         autoFitText = autoFit,
@@ -173,23 +195,25 @@ fun TextBlockEditSheet(
         isModified = true
     )
 
-    // Real-time local crop preview rendered against actual surrounding image pixels
-    LaunchedEffect(originalBitmap, draftBlock, previewOriginalOnly) {
+    // When eyedropper is active, show raw original pixels so user picks true original colors!
+    val showOriginalInCrop = previewOriginalOnly || eyedropperTarget != EyedropperTarget.NONE
+
+    LaunchedEffect(originalBitmap, draftBlock, showOriginalInCrop) {
         if (originalBitmap == null || originalBitmap.isRecycled) {
-            previewBitmap = null
+            previewResult = null
             return@LaunchedEffect
         }
         val rendered = withContext(Dispatchers.Default) {
-            if (previewOriginalOnly) {
-                ImageRenderer.renderCropPreview(
+            if (showOriginalInCrop) {
+                ImageRenderer.renderCropPreviewWithOrigin(
                     originalBitmap,
                     draftBlock.copy(eraseMode = EraseMode.TRANSPARENT, editedText = "")
                 )
             } else {
-                ImageRenderer.renderCropPreview(originalBitmap, draftBlock)
+                ImageRenderer.renderCropPreviewWithOrigin(originalBitmap, draftBlock)
             }
         }
-        previewBitmap = rendered
+        previewResult = rendered
     }
 
     ModalBottomSheet(
@@ -224,13 +248,16 @@ fun TextBlockEditSheet(
                 }
             }
 
-            // Live real-time cropped comparison preview
-            val previewBmp = previewBitmap
-            if (previewBmp != null && !previewBmp.isRecycled) {
+            // Live real-time cropped comparison preview + Tap-to-Sample Eyedropper
+            val res = previewResult
+            if (res != null && !res.bitmap.isRecycled) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = StudioBackground,
-                    border = BorderStroke(1.dp, StudioBorder),
+                    border = BorderStroke(
+                        width = if (eyedropperTarget != EyedropperTarget.NONE) 1.8.dp else 1.dp,
+                        color = if (eyedropperTarget != EyedropperTarget.NONE) AccentAmber else StudioBorder
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
@@ -243,12 +270,20 @@ fun TextBlockEditSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (previewOriginalOnly) "实时预览：原图区域" else "实时局部预览（与周围原字对比）",
+                                text = when (eyedropperTarget) {
+                                    EyedropperTarget.TEXT_COLOR -> "吸管模式：轻点下方原图取【文字色】"
+                                    EyedropperTarget.BG_COLOR -> "吸管模式：轻点下方原图取【背景色】"
+                                    EyedropperTarget.NONE -> if (previewOriginalOnly) "实时预览：原图区域" else "实时局部预览（与周围原字对比）"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (previewOriginalOnly) AccentCyan else TextSecondary
+                                color = if (eyedropperTarget != EyedropperTarget.NONE) AccentAmber
+                                else if (previewOriginalOnly) AccentCyan else TextSecondary
                             )
                             TextButton(
-                                onClick = { previewOriginalOnly = !previewOriginalOnly },
+                                onClick = {
+                                    eyedropperTarget = EyedropperTarget.NONE
+                                    previewOriginalOnly = !previewOriginalOnly
+                                },
                                 modifier = Modifier.height(28.dp)
                             ) {
                                 Icon(Icons.Default.Compare, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -259,14 +294,46 @@ fun TextBlockEditSheet(
                                 )
                             }
                         }
+
                         Image(
-                            bitmap = previewBmp.asImageBitmap(),
+                            bitmap = res.bitmap.asImageBitmap(),
                             contentDescription = "实时文字替换预览",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 68.dp, max = 148.dp)
+                                .heightIn(min = 72.dp, max = 152.dp)
                                 .padding(6.dp)
+                                .onSizeChanged { previewContainerSize = it }
+                                .pointerInput(res, eyedropperTarget, previewContainerSize) {
+                                    detectTapGestures { tapOffset ->
+                                        if (eyedropperTarget == EyedropperTarget.NONE) return@detectTapGestures
+                                        val orig = originalBitmap ?: return@detectTapGestures
+                                        if (orig.isRecycled || previewContainerSize.width <= 0 || previewContainerSize.height <= 0) {
+                                            return@detectTapGestures
+                                        }
+                                        val bmpW = res.bitmap.width.toFloat()
+                                        val bmpH = res.bitmap.height.toFloat()
+                                        val viewW = previewContainerSize.width.toFloat()
+                                        val viewH = previewContainerSize.height.toFloat()
+                                        val scale = min(viewW / bmpW, viewH / bmpH)
+                                        val drawnW = bmpW * scale
+                                        val drawnH = bmpH * scale
+                                        val offX = (viewW - drawnW) * 0.5f
+                                        val offY = (viewH - drawnH) * 0.5f
+                                        val localX = ((tapOffset.x - offX) / scale).roundToInt().coerceIn(0, res.bitmap.width - 1)
+                                        val localY = ((tapOffset.y - offY) / scale).roundToInt().coerceIn(0, res.bitmap.height - 1)
+                                        val imgX = (res.cropLeft + localX).coerceIn(0, orig.width - 1)
+                                        val imgY = (res.cropTop + localY).coerceIn(0, orig.height - 1)
+                                        val pickedColor = (0xFF shl 24) or (orig.getPixel(imgX, imgY) and 0x00FFFFFF)
+                                        if (eyedropperTarget == EyedropperTarget.TEXT_COLOR) {
+                                            textColor = pickedColor
+                                        } else if (eyedropperTarget == EyedropperTarget.BG_COLOR) {
+                                            backgroundColor = pickedColor
+                                            eraseMode = EraseMode.SOLID_FILL
+                                        }
+                                        eyedropperTarget = EyedropperTarget.NONE
+                                    }
+                                }
                         )
                     }
                 }
@@ -337,13 +404,11 @@ fun TextBlockEditSheet(
                         style = MaterialTheme.typography.labelLarge,
                         color = TextSecondary
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = isItalic,
-                            onClick = { isItalic = !isItalic },
-                            label = { Icon(Icons.Default.FormatItalic, contentDescription = "斜体", modifier = Modifier.size(16.dp)) }
-                        )
-                    }
+                    FilterChip(
+                        selected = isItalic,
+                        onClick = { isItalic = !isItalic },
+                        label = { Icon(Icons.Default.FormatItalic, contentDescription = "斜体", modifier = Modifier.size(16.dp)) }
+                    )
                 }
                 Slider(
                     value = fontWeight.toFloat(),
@@ -402,7 +467,7 @@ fun TextBlockEditSheet(
                 )
             }
 
-            // Collapsible precision typography & blending controls
+            // Collapsible precision typography & blending controls (includes rotation angle!)
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = StudioSurfaceElevated,
@@ -421,7 +486,7 @@ fun TextBlockEditSheet(
                     ) {
                         Icon(Icons.Default.Tune, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "精细排版与融合（字距 / 字宽 / 柔化 / 透明度 / 对齐）",
+                            text = "精细排版与融合（旋转 / 字距 / 字宽 / 柔化 / 透明度）",
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -440,10 +505,38 @@ fun TextBlockEditSheet(
                         .padding(horizontal = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Rotation angle (-45..+45 deg) for tilted poster stickers / crooked photos
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "旋转角度：${String.format(Locale.US, "%.1f°", rotationDeg)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                            if (abs(rotationDeg) > 0.1f) {
+                                TextButton(
+                                    onClick = { rotationDeg = 0f },
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("归零", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                        Slider(
+                            value = rotationDeg.coerceIn(-45f, 45f),
+                            onValueChange = { rotationDeg = (it * 2f).roundToInt() / 2f },
+                            valueRange = -45f..45f
+                        )
+                    }
+
                     // Letter spacing
                     Column {
                         Text(
-                            text = "字间距：${String.format("%.2f", letterSpacingEm)} em",
+                            text = "字间距：${String.format(Locale.US, "%.2f", letterSpacingEm)} em",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -466,10 +559,10 @@ fun TextBlockEditSheet(
                             valueRange = 0.70f..1.35f
                         )
                     }
-                    // Edge softness (matches JPEG/photo softness)
+                    // Edge softness
                     Column {
                         Text(
-                            text = "边缘柔化：${String.format("%.2f", textSoftnessPx)} px（匹配实拍模糊度）",
+                            text = "边缘柔化：${String.format(Locale.US, "%.2f", textSoftnessPx)} px（匹配实拍模糊度）",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -535,20 +628,38 @@ fun TextBlockEditSheet(
                 }
             }
 
-            // Text color swatches (always includes original auto-sampled color first)
+            // Text color swatches + Eyedropper button
             ColorSwatchRow(
-                title = "文字颜色（首项为原图自动取色）",
-                colors = listOf(block.textColor) + PRESET_TEXT_COLORS.filterNot { it == block.textColor },
+                title = "文字颜色 (${formatHexColor(textColor)})",
+                colors = listOf(textColor, block.textColor).distinct() +
+                    PRESET_TEXT_COLORS.filterNot { it == textColor || it == block.textColor },
                 selectedColor = textColor,
+                eyedropperActive = eyedropperTarget == EyedropperTarget.TEXT_COLOR,
+                onToggleEyedropper = {
+                    eyedropperTarget = if (eyedropperTarget == EyedropperTarget.TEXT_COLOR) {
+                        EyedropperTarget.NONE
+                    } else {
+                        EyedropperTarget.TEXT_COLOR
+                    }
+                },
                 onSelect = { textColor = it }
             )
 
-            // Background color swatches (when SOLID_FILL selected)
+            // Background color swatches + Eyedropper button (when SOLID_FILL selected)
             if (eraseMode == EraseMode.SOLID_FILL) {
                 ColorSwatchRow(
-                    title = "填充背景色（首项为原图自动取色）",
-                    colors = listOf(block.edgeColors.dominant) + PRESET_BG_COLORS.filterNot { it == block.edgeColors.dominant },
+                    title = "填充背景色 (${formatHexColor(backgroundColor)})",
+                    colors = listOf(backgroundColor, block.edgeColors.dominant).distinct() +
+                        PRESET_BG_COLORS.filterNot { it == backgroundColor || it == block.edgeColors.dominant },
                     selectedColor = backgroundColor,
+                    eyedropperActive = eyedropperTarget == EyedropperTarget.BG_COLOR,
+                    onToggleEyedropper = {
+                        eyedropperTarget = if (eyedropperTarget == EyedropperTarget.BG_COLOR) {
+                            EyedropperTarget.NONE
+                        } else {
+                            EyedropperTarget.BG_COLOR
+                        }
+                    },
                     onSelect = { backgroundColor = it }
                 )
             }
@@ -592,10 +703,26 @@ private fun ColorSwatchRow(
     title: String,
     colors: List<Int>,
     selectedColor: Int,
+    eyedropperActive: Boolean,
+    onToggleEyedropper: () -> Unit,
     onSelect: (Int) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+            FilterChip(
+                selected = eyedropperActive,
+                onClick = onToggleEyedropper,
+                leadingIcon = {
+                    Icon(Icons.Default.Colorize, contentDescription = "吸管取色", modifier = Modifier.size(15.dp))
+                },
+                label = { Text(if (eyedropperActive) "点击预览图取色" else "吸管取色", style = MaterialTheme.typography.labelSmall) }
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

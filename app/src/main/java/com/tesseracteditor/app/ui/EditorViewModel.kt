@@ -6,10 +6,13 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tesseracteditor.app.imaging.ColorSampler
+import com.tesseracteditor.app.imaging.DocumentQuad
+import com.tesseracteditor.app.imaging.DocumentScanner
 import com.tesseracteditor.app.imaging.ExportFormat
 import com.tesseracteditor.app.imaging.FontManager
 import com.tesseracteditor.app.imaging.ImageIO
 import com.tesseracteditor.app.imaging.ImageRenderer
+import com.tesseracteditor.app.imaging.ScanFilterMode
 import com.tesseracteditor.app.model.BoxRect
 import com.tesseracteditor.app.model.CustomFontInfo
 import com.tesseracteditor.app.model.EditableTextBlock
@@ -19,6 +22,7 @@ import com.tesseracteditor.app.model.OcrGranularity
 import com.tesseracteditor.app.model.OcrLayoutMode
 import com.tesseracteditor.app.ocr.LanguageManager
 import com.tesseracteditor.app.ocr.OcrEngine
+import com.tesseracteditor.app.ocr.OcrResultProcessor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +40,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class EditorUiState(
+    val rawImportedBitmap: Bitmap? = null,
     val originalBitmap: Bitmap? = null,
     val renderedBitmap: Bitmap? = null,
     val blocks: List<EditableTextBlock> = emptyList(),
@@ -43,6 +48,13 @@ data class EditorUiState(
     val editingBlockId: String? = null,
     val showOcrBoxes: Boolean = true,
     val isComparingOriginal: Boolean = false,
+    val isRoiDrawMode: Boolean = false,
+    val isScanStudioOpen: Boolean = false,
+    val scanQuad: DocumentQuad = DocumentQuad.DEFAULT_INSET,
+    val scanFilterMode: ScanFilterMode = ScanFilterMode.ORIGINAL,
+    val scanBrightness: Float = 0f,
+    val scanContrast: Float = 1.0f,
+    val isApplyingScan: Boolean = false,
     val isInitializingModels: Boolean = true,
     val isScanning: Boolean = false,
     val scanProgress: Int = 0,
@@ -97,7 +109,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val result = FontManager.importFontFromUri(getApplication(), uri)
             result.onSuccess { font ->
                 refreshCustomFonts()
-                // If user is currently editing a block, apply the newly imported font immediately
                 val editId = _uiState.value.editingBlockId
                 if (editId != null) {
                     val target = _uiState.value.blocks.firstOrNull { it.id == editId }
@@ -152,13 +163,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusMessage = message) }
     }
 
-    fun loadImageFromUri(uri: Uri) {
+    fun loadImageFromUri(uri: Uri, openScanStudioFirst: Boolean = false) {
         loadImageJob?.cancel()
         ocrEngine.cancelCurrentRecognition()
         loadImageJob = viewModelScope.launch {
             val result = ImageIO.loadBitmapFromUri(getApplication(), uri)
             result.onSuccess { bitmap ->
-                setLoadedBitmap(bitmap, autoScan = true)
+                if (openScanStudioFirst) {
+                    val detectedQuad = withContext(Dispatchers.Default) {
+                        DocumentScanner.detectDocumentQuad(bitmap)
+                    }
+                    setLoadedBitmap(bitmap, autoScan = false, updateRawSource = true)
+                    _uiState.update {
+                        it.copy(
+                            isScanStudioOpen = true,
+                            scanQuad = detectedQuad,
+                            scanFilterMode = ScanFilterMode.MAGIC_COLOR,
+                            scanBrightness = 0f,
+                            scanContrast = 1.0f
+                        )
+                    }
+                } else {
+                    setLoadedBitmap(bitmap, autoScan = true, updateRawSource = true)
+                }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(statusMessage = "加载图片失败：${err.localizedMessage ?: "未知错误"}")
@@ -172,16 +199,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         ocrEngine.cancelCurrentRecognition()
         loadImageJob = viewModelScope.launch {
             val bitmap = withContext(Dispatchers.Default) { ImageIO.generateSampleBitmap() }
-            setLoadedBitmap(bitmap, autoScan = true)
+            setLoadedBitmap(bitmap, autoScan = true, updateRawSource = true)
         }
     }
 
-    internal fun setLoadedBitmap(bitmap: Bitmap, autoScan: Boolean = true) {
+    internal fun setLoadedBitmap(
+        bitmap: Bitmap,
+        autoScan: Boolean = true,
+        updateRawSource: Boolean = true
+    ) {
         renderJob?.cancel()
         history.clear()
         gestureStartSnapshot = null
         _uiState.update {
             it.copy(
+                rawImportedBitmap = if (updateRawSource) bitmap else it.rawImportedBitmap,
                 originalBitmap = bitmap,
                 renderedBitmap = bitmap,
                 blocks = emptyList(),
@@ -189,12 +221,92 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 editingBlockId = null,
                 showOcrBoxes = true,
                 isComparingOriginal = false,
+                isRoiDrawMode = false,
+                isScanStudioOpen = false,
+                scanQuad = if (updateRawSource) DocumentQuad.FULL_IMAGE else it.scanQuad,
+                scanFilterMode = if (updateRawSource) ScanFilterMode.ORIGINAL else it.scanFilterMode,
+                scanBrightness = if (updateRawSource) 0f else it.scanBrightness,
+                scanContrast = if (updateRawSource) 1.0f else it.scanContrast,
                 canUndo = false,
                 canRedo = false
             )
         }
         if (autoScan) {
-            runOcr()
+            runOcr(keepModifiedBlocks = false)
+        }
+    }
+
+    fun openDocumentScanStudio() {
+        val raw = _uiState.value.rawImportedBitmap ?: _uiState.value.originalBitmap ?: return
+        viewModelScope.launch {
+            val initialQuad = if (_uiState.value.scanQuad.isFullImage()) {
+                withContext(Dispatchers.Default) { DocumentScanner.detectDocumentQuad(raw) }
+            } else {
+                _uiState.value.scanQuad
+            }
+            _uiState.update {
+                it.copy(
+                    isScanStudioOpen = true,
+                    isRoiDrawMode = false,
+                    scanQuad = initialQuad
+                )
+            }
+        }
+    }
+
+    fun closeDocumentScanStudio() {
+        _uiState.update { it.copy(isScanStudioOpen = false) }
+        // If user came from camera scan and skipped straight through with no blocks yet, run OCR
+        if (_uiState.value.originalBitmap != null && _uiState.value.blocks.isEmpty() && !_uiState.value.isScanning) {
+            runOcr(keepModifiedBlocks = false)
+        }
+    }
+
+    fun rotateRawImage90InScanStudio() {
+        val raw = _uiState.value.rawImportedBitmap ?: _uiState.value.originalBitmap ?: return
+        viewModelScope.launch {
+            val rotated = withContext(Dispatchers.Default) { DocumentScanner.rotate90Clockwise(raw) }
+            val quad = withContext(Dispatchers.Default) { DocumentScanner.detectDocumentQuad(rotated) }
+            _uiState.update {
+                it.copy(
+                    rawImportedBitmap = rotated,
+                    originalBitmap = rotated,
+                    renderedBitmap = rotated,
+                    scanQuad = quad
+                )
+            }
+        }
+    }
+
+    fun applyDocumentScan(
+        quad: DocumentQuad,
+        filterMode: ScanFilterMode,
+        brightness: Float,
+        contrast: Float
+    ) {
+        val raw = _uiState.value.rawImportedBitmap ?: _uiState.value.originalBitmap ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isApplyingScan = true) }
+            val processed = withContext(Dispatchers.Default) {
+                val warped = DocumentScanner.warpPerspective(raw, quad)
+                val enhanced = DocumentScanner.applyEnhancement(warped, filterMode, brightness, contrast)
+                if (warped !== raw && warped !== enhanced && !warped.isRecycled) {
+                    warped.recycle()
+                }
+                enhanced
+            }
+            _uiState.update {
+                it.copy(
+                    isApplyingScan = false,
+                    isScanStudioOpen = false,
+                    scanQuad = quad,
+                    scanFilterMode = filterMode,
+                    scanBrightness = brightness,
+                    scanContrast = contrast,
+                    statusMessage = "已完成文档透视拉正与「${filterMode.label}」增强，正在识别文字…"
+                )
+            }
+            setLoadedBitmap(processed, autoScan = true, updateRawSource = false)
         }
     }
 
@@ -203,7 +315,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         applyBlocksState(blocks)
     }
 
-    fun runOcr() {
+    fun runOcr(keepModifiedBlocks: Boolean = false) {
         val bitmap = _uiState.value.originalBitmap ?: return
         val previousOcr = ocrJob
         ocrEngine.cancelCurrentRecognition()
@@ -222,12 +334,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isScanning = true,
                     scanProgress = 0,
                     selectedBlockId = null,
-                    editingBlockId = null
+                    editingBlockId = null,
+                    isRoiDrawMode = false
                 )
             }
 
             val state = _uiState.value
-            val customBlocksToKeep = state.blocks.filter { it.isCustom }
+            val preservedBlocks = if (keepModifiedBlocks) {
+                state.blocks.filter { it.hasVisualEffect }
+            } else {
+                state.blocks.filter { it.isCustom }
+            }
 
             val result = ocrEngine.recognizeTextBlocks(
                 originalBitmap = bitmap,
@@ -241,7 +358,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
             result.onSuccess { detected ->
                 history.clear()
-                val combined = detected + customBlocksToKeep
+                // Drop newly detected boxes that overlap user-preserved modified blocks
+                val filteredNew = if (preservedBlocks.isEmpty()) {
+                    detected
+                } else {
+                    detected.filter { newBlk ->
+                        preservedBlocks.none { kept ->
+                            OcrResultProcessor.computeIoU(kept.originalBounds, newBlk.originalBounds) >= 0.35f
+                        }
+                    }
+                }
+                val combined = filteredNew + preservedBlocks
                 _uiState.update {
                     it.copy(
                         isScanning = false,
@@ -249,10 +376,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         blocks = combined,
                         canUndo = false,
                         canRedo = false,
-                        statusMessage = if (detected.isEmpty()) {
-                            "未检测到明显文字，可尝试切换语言包或「稀疏/海报」模式，或手动添加文字"
+                        statusMessage = if (filteredNew.isEmpty() && preservedBlocks.isEmpty()) {
+                            "未检测到明显文字，可尝试「框选改字」、切换「文档/去阴影」或「海报/卡片」模式"
+                        } else if (keepModifiedBlocks && preservedBlocks.isNotEmpty()) {
+                            "重新识别完成：保留 ${preservedBlocks.size} 处已改文字，补充 ${filteredNew.size} 处文字框"
                         } else {
-                            "识别完成：共发现 ${detected.size} 处文字，点击任意文字框即可直接修改"
+                            "识别完成：共发现 ${filteredNew.size} 处文字，点击任意文字框即可直接修改"
                         }
                     )
                 }
@@ -267,6 +396,62 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             statusMessage = "OCR 识别中断或失败：${err.localizedMessage ?: "未知错误"}"
                         )
                     }
+                }
+            }
+        }
+    }
+
+    fun toggleRoiDrawMode() {
+        _uiState.update {
+            val next = !it.isRoiDrawMode
+            it.copy(
+                isRoiDrawMode = next,
+                selectedBlockId = if (next) null else it.selectedBlockId,
+                statusMessage = if (next) "请在图片上直接单指拖框，松手即可局部识别并改字" else null
+            )
+        }
+    }
+
+    fun recognizeRegionAndEdit(regionBox: BoxRect) {
+        val bitmap = _uiState.value.originalBitmap ?: return
+        if (regionBox.width < 14f || regionBox.height < 14f) {
+            _uiState.update { it.copy(statusMessage = "框选区域过小，请拉大一些再试") }
+            return
+        }
+
+        _uiState.update { it.copy(isRoiDrawMode = false, isScanning = true, scanProgress = 35) }
+        viewModelScope.launch {
+            if (_uiState.value.isInitializingModels) {
+                languageManager.ensureBundledLanguagesExtracted()
+                refreshLanguageList()
+                _uiState.update { it.copy(isInitializingModels = false) }
+            }
+
+            val result = ocrEngine.recognizeRegion(
+                originalBitmap = bitmap,
+                regionBox = regionBox,
+                languages = _uiState.value.selectedLanguageCodes.toList()
+            )
+            result.onSuccess { block ->
+                val current = _uiState.value.blocks
+                history.recordBeforeMutation(current)
+                val next = current + block
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        scanProgress = 100,
+                        selectedBlockId = block.id,
+                        editingBlockId = block.id,
+                        showOcrBoxes = true
+                    )
+                }
+                applyBlocksState(next)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        statusMessage = "局部识别失败：${err.localizedMessage ?: "未知错误"}"
+                    )
                 }
             }
         }
@@ -317,7 +502,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else null
             val calibrated = if (sampled != null) {
                 ImageRenderer.calibrateTypographyToBox(
-                    sampleText = target.originalText,
+                    sampleText = target.originalText.ifBlank { "国A" },
                     targetBox = target.originalBounds,
                     family = sampled.estimatedFontFamily,
                     customFontPath = null,
@@ -343,6 +528,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         fontWeight = sampled?.estimatedFontWeight ?: 400,
                         letterSpacingEm = calibrated?.letterSpacingEm ?: 0f,
                         textScaleX = calibrated?.textScaleX ?: 1f,
+                        rotationDeg = 0f,
                         textSoftnessPx = sampled?.estimatedSoftnessPx ?: 0.35f,
                         textOpacity = 1f,
                         autoFitText = true,
@@ -368,7 +554,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
 
-        // Safe bounds calculation even for very small images (avoid coerceIn(min > max))
         val maxBoxW = max(12f, w * 0.85f)
         val minBoxW = min(140f, maxBoxW)
         val boxW = (w * 0.48f).coerceIn(minBoxW, maxBoxW)
@@ -406,7 +591,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 selectedBlockId = newBlock.id,
                 editingBlockId = newBlock.id,
-                showOcrBoxes = true
+                showOcrBoxes = true,
+                isRoiDrawMode = false
             )
         }
         applyBlocksState(next)
@@ -524,12 +710,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isComparingOriginal = comparing) }
     }
 
-    fun updateOcrSettings(granularity: OcrGranularity, layoutMode: OcrLayoutMode, rescan: Boolean) {
+    fun updateOcrSettings(
+        granularity: OcrGranularity,
+        layoutMode: OcrLayoutMode,
+        rescan: Boolean,
+        keepModifiedBlocks: Boolean = false
+    ) {
         _uiState.update {
             it.copy(granularity = granularity, layoutMode = layoutMode)
         }
         if (rescan && _uiState.value.originalBitmap != null) {
-            runOcr()
+            runOcr(keepModifiedBlocks = keepModifiedBlocks)
         }
     }
 

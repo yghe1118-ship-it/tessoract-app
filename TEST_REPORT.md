@@ -1,12 +1,12 @@
 # Tesseract 改字（Android）多轮深度测试与问题修正报告
 
-- **目标版本**：`v1.2.0`（`versionCode = 4`，自然排版融合 + R8 正式优化版）
-- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 OCR 准确率实测基准、排版高保真还原专项校验、Release R8 混淆压缩与签名产物校验
-- **最终结论**：**36 / 36 项自动化测试全部通过，Android Lint 0 错误 / 0 代码与图标警告，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
+- **目标版本**：`v1.3.0`（`versionCode = 5`，全能扫描增强工作室 + 复杂场景深测优化 + R8 正式版）
+- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 多轮复杂场景 OCR 实测基准（含阴影红章、长截图、表格、斜拍透视）、排版高保真还原专项校验、Release R8 混淆压缩与签名产物校验
+- **最终结论**：**41 / 41 项自动化测试全部通过，Android Lint 0 错误，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
 
 ---
 
-## 一、四轮测试总览
+## 一、六轮测试总览
 
 | 轮次 | 测试类型 | 核心覆盖范围 | 发现问题数 | 最终状态 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -14,6 +14,8 @@
 | **第 2 轮** | Robolectric Android 框架级集成测试（API 27/28/34 + Native Skia） | 真实 `ContentResolver`、一次性流相册 Provider、EXIF 90° 旋转、超大图缩放、损坏/空文件兜底、`FileProvider` 导出、`MediaStore`/API 28 存相册、`ImageRenderer` 像素级擦除与重绘、APK 离线字库解压与损坏自愈、`EditorViewModel` 全编辑流、`MainActivity` 分享 Intent 生命周期 | 3 项（含 1 项解码单次读加固 + 2 项测试隔离/配置） | **31 / 31 全部通过** |
 | **第 3 轮** | 真实 Tesseract 5 OCR 实测基准（使用 APK 内置 `chi_sim`/`chi_tra`/`eng`） | 浅底文档、深底白字+浅底混排、繁体中文、彩色卡片/带边框海报、720p 小字号手机截图 | 2 项识别策略缺陷 | 已落地小图 2× 自动放大识别 + 新增 Sauvola 海报/卡片模式 |
 | **第 4 轮** | Release R8 混淆压缩 + 签名 + DEX/JNI 校验 | `isMinifyEnabled=true`、`isShrinkResources=true`、`apksigner verify`、`aapt2 dump badging`、`dexdump` 校验 JNI 类与回调 | 1 项 ProGuard 回调保活加固 | **41 MB Release APK 全项通过** |
+| **第 5 轮** | `v1.2.0` 自然排版还原专项测试 | 1:1 实体字高反解、像素级字重（100–900）与黑体/宋体识别、自定义字体导入、羽化噪点融合、实时局部对比预览 | 1 项（排版还原体系升级） | **36 / 36 全部通过** |
+| **第 6 轮** | `v1.3.0` 复杂场景专项实测 + 扫描全能王级扫描增强回归 | 斜拍文档四角自动检测与透视拉正、6 种扫描滤镜（含去红章/黑白防空心）、12MP 无损长截图与自动纵向分片 OCR、表格按列智能拆框、手指框选局部识别、旋转角度与吸管取色、ISO PDF 1.4 导出 | 3 项边界缺陷（PDF 兼容、表格行序抖动、黑白粗体空心） | **41 / 41 全部通过** |
 
 ---
 
@@ -112,9 +114,22 @@
   - **编辑面板顶部实时局部原图对比预览**：拖动任意字体/字号/粗细/字距滑块时，顶部即时渲染周围原图上下文对比图，并支持一键切换「对比原图」。
 - **回归验证**：新增 `TypographyMatchingAndroidTest`（5 项 Robolectric Native Skia 测试）全部通过，精确字号反解误差 `< 8%`（原公式误差约 -35%）。
 
+### 12. [高 / P1] `v1.3.0` 复杂场景深测 & 全能扫描工作室（3 项回归拦截并修正）
+- **来源**：资深 PM 复杂场景多轮实测 + 第 6 轮 `DocumentScannerAndV13Test` 回归
+- **位置**：`DocumentScanner.kt`、`OcrResultProcessor.kt`、`OcrEngine.kt`、`ImageIO.kt`、`ImageRenderer.kt`、`DocumentScanStudio.kt`、`InteractiveImageCanvas.kt`、`TextBlockEditSheet.kt`、`EditorViewModel.kt`
+- **新增核心能力**：
+  - **全能扫描增强工作室（CamScanner 级）**：自动四角切边、带实时放大镜（Loupe）的四角拖拽与 90° 旋转、原生 `Matrix.setPolyToPoly` 透视拉正、6 种积分图扫描滤镜（含「去红章」将阴影红章发票 OCR 召回率由 43% 恢复至 100%）+ 亮度/对比度调节；
+  - **12MP 无损长截图 + 自动纵向分片 OCR**：`1080×4800` 等长截图 100% 保留原始清晰度，自动带重叠纵向切块并用 IoU 去重；
+  - **表格按列智能拆框 + 手指框选局部识别（`框选改字`） + 旋转角度（`-45°..+45°`） + 实时预览吸管取色 + 重识别防丢改字弹窗**；
+  - **一键导出标准 PDF 文档**：自动适配横/竖 A4 及超长截图自适应长页。
+- **第 6 轮自动化测试拦截并修正的 3 项真实边界缺陷**：
+  1. **`android.graphics.pdf.PdfDocument` 在无原生 PDF 后端环境抛 `IllegalStateException: document is closed!` 且输出体积大**：升级为纯 Kotlin ISO 32000-1 PDF 1.4 `/DCTDecode`（JPEG 直嵌）写入器，文件体积缩减约 10 倍、零原生额外内存开销且跨 API 24–36 与 Robolectric 100% 一致通过；
+  2. **表格同行按列拆框后因 2px 垂直抖动导致列序颠倒**：`groupWordsIntoColumnAwareLines` 末尾不再按精确 `bounds.top` 重排，完整保留行优先从左到右阅读顺序；
+  3. **`BW_SCAN` 黑白扫描在粗体字/纯黑图标中心出现“空心发白”**：将局部均值窗口扩大至全半径并引入深色墨迹参考下限（`max(85, localMean)`），兼顾重阴影飘白与粗体实心不空洞。
+
 ---
 
-## 三、自动化测试用例清单（36 / 36 通过）
+## 三、自动化测试用例清单（41 / 41 通过）
 
 | 测试类 | 用例数 | 验证内容 | 结果 |
 | :--- | :---: | :--- | :---: |
@@ -122,20 +137,21 @@
 | `OcrResultProcessorTest` | 3 | 中英文/全角标点/数字混排空格清洗、坐标缩放与噪声过滤、小图放大/大图缩小目标尺寸计算 | PASS |
 | `EditorHistoryAndCanvasTest` | 2 | 撤销/重做历史栈与新修改清空重做栈、画布坐标双向变换与最小框体优先命中 | PASS |
 | `ImageIOTest` | 3 | 等比缩放目标尺寸与 2 的幂次采样率计算 | PASS |
-| `ImageIOAndroidIntegrationTest` | 9 | API 34/27 一次性流加载、EXIF 90° 自动旋转、4000×2000 大图缩放、损坏/空文件/无效 URI 容错、示例图生成、`FileProvider` 拍照与分享导出回环解码、API 28 存相册 | PASS |
+| `ImageIOAndroidIntegrationTest` | 9 | API 34/27 一次性流加载、EXIF 90° 自动旋转、12MP 超大图缩放、损坏/空文件/无效 URI 容错、示例图生成、`FileProvider` 拍照与分享导出回环解码、API 28 存相册 | PASS |
 | `ImageRendererAndroidTest` | 3 | 原图不篡改校验 + 智能擦除纯清像素验证 + 纯色填充与蓝字渲染验证、拖拽移位后旧位擦除与新位绘制、0 尺寸边界防崩溃 | PASS |
 | `LanguageManagerAndroidTest` | 2 | APK 内置 3 份 `traineddata` 解压与内置防删/外置可删校验、损坏截断字库自动重解压自愈 | PASS |
 | `EditorViewModelAndroidTest` | 2 | `40×30` 极小图新增与极限拖边/缩放防崩溃、完整编辑/撤销/重做/还原/删自定义块状态机 | PASS |
 | `MainActivityAndClosedLoopTest` | 3 | `MainActivity` 接收外部 `ACTION_SEND` 分享图片生命周期、`clampPanOffset` 边界钳位、内置示例图深色横幅取色→擦除改字→导出全闭环 | PASS |
 | `TypographyMatchingAndroidTest` | 5 | 1:1 实体字高精确反解（误差 <8%）、字重单调性与宋体/黑体笔画比判别、平滑渐变 vs 噪点照片区分、局部对比预览裁剪、真实 `.ttf` 自定义字体导入与非法扩展名拦截 | PASS |
-| **合计** | **36** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ 排版高保真还原** | **36 / 36 PASS** |
+| `DocumentScannerAndV13Test` | 5 | 深色桌面自动四角检测与透视拉正、6 种扫描滤镜（去红章/去阴影/黑白防空心）、`1080×4800` 无损长截图与纵向分片 IoU 去重、表格按列拆框与混排字号拆分、旋转文字渲染与 PDF 1.4 导出魔数校验 | PASS |
+| **合计** | **41** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ 排版还原 + 扫描增强** | **41 / 41 PASS** |
 
 ---
 
 ## 四、Release 正式包产物校验记录
 
-- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.2.0-release.apk`）
-- **包体积**：`41 MB`（含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
+- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.3.0-release.apk`）
+- **包体积**：`41 MB`（零 OpenCV 依赖，含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
 - **签名验证（`apksigner verify --verbose`）**：`Verifies`（APK Signature Scheme v2: `true`，`Number of signers: 1`）
-- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='4'`，`versionName='1.2.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
+- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='5'`，`versionName='1.3.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
 - **混淆后 JNI 留存校验（`dexdump`）**：`TessBaseAPI`、`ResultIterator`、`PageIterator`、`ProgressNotifier`、`ProgressValues`、`PageSegMode`、`PageIteratorLevel`、`OcrEngineMode` 全部完整保留

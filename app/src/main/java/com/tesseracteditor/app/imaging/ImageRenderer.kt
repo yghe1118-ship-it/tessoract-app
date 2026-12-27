@@ -130,14 +130,25 @@ object ImageRenderer {
         return output
     }
 
+    data class CropPreviewResult(
+        val bitmap: Bitmap,
+        val cropLeft: Int,
+        val cropTop: Int
+    )
+
     /**
      * Renders a fast cropped preview around [previewBlock] (including surrounding original pixels
-     * and neighboring lines) so users can match font family/size/weight in real time inside the edit sheet.
+     * and neighboring lines) so users can match font family/size/weight and pick exact colors via eyedropper.
      */
     fun renderCropPreview(
         original: Bitmap,
         previewBlock: EditableTextBlock
-    ): Bitmap {
+    ): Bitmap = renderCropPreviewWithOrigin(original, previewBlock).bitmap
+
+    fun renderCropPreviewWithOrigin(
+        original: Bitmap,
+        previewBlock: EditableTextBlock
+    ): CropPreviewResult {
         require(!original.isRecycled) { "Original bitmap has been recycled" }
         val imgW = original.width
         val imgH = original.height
@@ -170,7 +181,7 @@ object ImageRenderer {
 
         val canvas = Canvas(crop)
         renderBlocksOntoCanvas(canvas, listOf(shiftedBlock), cropW.toFloat(), cropH.toFloat())
-        return crop
+        return CropPreviewResult(crop, cropLeft, cropTop)
     }
 
     fun renderBlocksOntoCanvas(
@@ -185,17 +196,32 @@ object ImageRenderer {
         // Phase 1: Erase original regions first so overlapping replacement text won't be wiped out
         for (block in activeBlocks) {
             if (!block.isCustom && block.eraseMode != EraseMode.TRANSPARENT) {
-                drawErasePatch(canvas, block, imageWidth, imageHeight)
+                if (abs(block.rotationDeg) > 0.1f) {
+                    canvas.save()
+                    canvas.rotate(block.rotationDeg, block.originalBounds.centerX, block.originalBounds.centerY)
+                    drawErasePatch(canvas, block, imageWidth, imageHeight)
+                    canvas.restore()
+                } else {
+                    drawErasePatch(canvas, block, imageWidth, imageHeight)
+                }
             }
         }
 
         // Phase 2: Draw replacement / newly added text cleanly on top
         for (block in activeBlocks) {
+            val rotated = abs(block.rotationDeg) > 0.1f
+            if (rotated) {
+                canvas.save()
+                canvas.rotate(block.rotationDeg, block.bounds.centerX, block.bounds.centerY)
+            }
             if (block.isCustom && block.eraseMode != EraseMode.TRANSPARENT) {
                 drawErasePatch(canvas, block, imageWidth, imageHeight, useCurrentBounds = true)
             }
             if (block.editedText.isNotBlank()) {
                 drawReplacementText(canvas, block)
+            }
+            if (rotated) {
+                canvas.restore()
             }
         }
     }

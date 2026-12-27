@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -189,7 +190,7 @@ fun LanguageManagerDialog(
 fun OcrSettingsDialog(
     granularity: OcrGranularity,
     layoutMode: OcrLayoutMode,
-    onApply: (OcrGranularity, OcrLayoutMode, Boolean) -> Unit,
+    onApply: (OcrGranularity, OcrLayoutMode) -> Unit,
     onDismiss: () -> Unit
 ) {
     var pickedGranularity by remember { mutableStateOf(granularity) }
@@ -213,14 +214,14 @@ fun OcrSettingsDialog(
                         }
                     }
                     Text(
-                        text = "「按行识别」适合整句修改，「按词识别」适合单独改动某个价格或词组。",
+                        text = "「按行识别」现已支持表格列间距自动拆分，不破坏表格竖线；「按词识别」适合单独改动单个词组。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("版面分析模式（PSM）", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+                    Text("版面与增强模式", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -234,7 +235,7 @@ fun OcrSettingsDialog(
                         }
                     }
                     Text(
-                        text = "「自动版面」适合文档/截图/深浅混排；「海报/卡片」启用 Sauvola 自适应二值化，专为彩色卡片与带边框海报优化；「稀疏文字」适合零散标语。",
+                        text = "「自动版面」适合截图/深浅混排；「文档/去阴影」自动匀光并消除红章干扰（实拍合同/票据首选）；「海报/卡片」启用 Sauvola 自适应二值化；「稀疏文字」适合零散标语。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -243,8 +244,8 @@ fun OcrSettingsDialog(
         },
         confirmButton = {
             Button(onClick = {
-                onApply(pickedGranularity, pickedLayout, true)
                 onDismiss()
+                onApply(pickedGranularity, pickedLayout)
             }) {
                 Text("应用并重新识别")
             }
@@ -252,6 +253,58 @@ fun OcrSettingsDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+fun RescanConfirmDialog(
+    modifiedCount: Int,
+    onKeepModifiedAndRescan: () -> Unit,
+    onDiscardAndRescan: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioSurface,
+        title = { Text("当前有 $modifiedCount 处已修改文字") },
+        text = {
+            Text(
+                text = "重新识别会刷新画布上的文字框。你可以选择「保留已改文字」仅补充识别其余区域，或清空所有修改重新开始。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        },
+        confirmButton = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onKeepModifiedAndRescan()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("保留已改文字并补识别（推荐）")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onDiscardAndRescan()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("清空修改并全部重识别")
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("取消")
+                }
             }
         }
     )
@@ -269,7 +322,7 @@ fun ExportDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StudioSurface,
-        title = { Text("导出修改后的图片") },
+        title = { Text("导出修改后的文件") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
@@ -277,11 +330,17 @@ fun ExportDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     ExportFormat.entries.forEach { fmt ->
                         FilterChip(
                             selected = selectedFormat == fmt,
                             onClick = { selectedFormat = fmt },
+                            leadingIcon = if (fmt == ExportFormat.PDF) {
+                                { Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else null,
                             label = { Text(fmt.label) }
                         )
                     }
@@ -310,7 +369,7 @@ fun ExportDialog(
                     ) {
                         Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("存到相册")
+                        Text(if (selectedFormat == ExportFormat.PDF) "保存 PDF" else "存到相册")
                     }
                 }
             }

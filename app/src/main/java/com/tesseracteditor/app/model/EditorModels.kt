@@ -28,6 +28,7 @@ enum class OcrGranularity(val label: String) {
 
 enum class OcrLayoutMode(val label: String) {
     AUTO("自动版面"),
+    DOCUMENT_ENHANCE("文档/去阴影"),
     POSTER("海报/卡片"),
     SPARSE("稀疏文字")
 }
@@ -97,6 +98,7 @@ data class EditableTextBlock(
     val fontWeight: Int = 400, // Continuous CSS-style weight 100..900
     val letterSpacingEm: Float = 0f,
     val textScaleX: Float = 1f,
+    val rotationDeg: Float = 0f, // Supports tilted poster stickers & crooked photos (-45..+45)
     val textSoftnessPx: Float = 0.35f,
     val textOpacity: Float = 1f,
     val autoFitText: Boolean = true,
