@@ -57,7 +57,7 @@ A native Android (Kotlin + Jetpack Compose + Material 3) offline OCR and **in-pl
 Requirements: JDK 17+, Android SDK (API 35), Gradle 8.8+.
 
 ```bash
-# Run all 41 unit & Robolectric Android framework integration tests
+# Run all 43 unit & Robolectric Android framework integration tests
 ./gradlew testDebugUnitTest
 
 # Run Android Lint static analysis

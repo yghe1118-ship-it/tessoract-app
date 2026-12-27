@@ -1,12 +1,12 @@
 # Tesseract 改字（Android）多轮深度测试与问题修正报告
 
-- **目标版本**：`v1.3.0`（`versionCode = 5`，全能扫描增强工作室 + 复杂场景深测优化 + R8 正式版）
-- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 多轮复杂场景 OCR 实测基准（含阴影红章、长截图、表格、斜拍透视）、排版高保真还原专项校验、Release R8 混淆压缩与签名产物校验
-- **最终结论**：**41 / 41 项自动化测试全部通过，Android Lint 0 错误，Release APK（41 MB）通过 `apksigner`、`aapt2` 与 `dexdump` 全项校验**
+- **目标版本**：`v1.3.1`（`versionCode = 6`，全能扫描流畅度与斜拍四角检测深度重构 + 永久正式签名版）
+- **测试范围**：全量源码静态审计、Android Lint 静态检查、Robolectric 4.13 真实 Android 框架集成测试（API 27 / 28 / 34 + Native Skia 渲染）、真实 Tesseract 5 多轮复杂场景 OCR 实测基准（含阴影红章、长截图、表格、斜拍透视）、斜拍梯形与浅色木桌自动切边专项回归、排版高保真还原专项校验、Release R8 混淆压缩与永久正式 v2/v3 签名产物校验
+- **最终结论**：**43 / 43 项自动化测试全部通过，Android Lint 0 错误，Release APK（40.5 MB）通过 `apksigner`（v2/v3 正式签名）、`aapt2` 与 `dexdump` 全项校验**
 
 ---
 
-## 一、六轮测试总览
+## 一、七轮测试总览
 
 | 轮次 | 测试类型 | 核心覆盖范围 | 发现问题数 | 最终状态 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -16,6 +16,7 @@
 | **第 4 轮** | Release R8 混淆压缩 + 签名 + DEX/JNI 校验 | `isMinifyEnabled=true`、`isShrinkResources=true`、`apksigner verify`、`aapt2 dump badging`、`dexdump` 校验 JNI 类与回调 | 1 项 ProGuard 回调保活加固 | **41 MB Release APK 全项通过** |
 | **第 5 轮** | `v1.2.0` 自然排版还原专项测试 | 1:1 实体字高反解、像素级字重（100–900）与黑体/宋体识别、自定义字体导入、羽化噪点融合、实时局部对比预览 | 1 项（排版还原体系升级） | **36 / 36 全部通过** |
 | **第 6 轮** | `v1.3.0` 复杂场景专项实测 + 扫描全能王级扫描增强回归 | 斜拍文档四角自动检测与透视拉正、6 种扫描滤镜（含去红章/黑白防空心）、12MP 无损长截图与自动纵向分片 OCR、表格按列智能拆框、手指框选局部识别、旋转角度与吸管取色、ISO PDF 1.4 导出 | 3 项边界缺陷（PDF 兼容、表格行序抖动、黑白粗体空心） | **41 / 41 全部通过** |
+| **第 7 轮** | `v1.3.1` 真机反馈专项优化：手动拉正卡顿 + 斜拍四角识别不准 | 稳定 `pointerInput`、1600px 预缩放缓存、零分配 Canvas 放大镜、8 手柄拖拽、闭运算去字 + 梯度定向霍夫 4 线求交 + 背景色差凸包 4 角缩减混合检测、永久正式 v2/v3 签名 | 2 项真机体验核心问题 | **43 / 43 全部通过** |
 
 ---
 
@@ -127,9 +128,20 @@
   2. **表格同行按列拆框后因 2px 垂直抖动导致列序颠倒**：`groupWordsIntoColumnAwareLines` 末尾不再按精确 `bounds.top` 重排，完整保留行优先从左到右阅读顺序；
   3. **`BW_SCAN` 黑白扫描在粗体字/纯黑图标中心出现“空心发白”**：将局部均值窗口扩大至全半径并引入深色墨迹参考下限（`max(85, localMean)`），兼顾重阴影飘白与粗体实心不空洞。
 
+### 13. [高 / P1] `v1.3.1` 真机反馈：手动四角拉正严重卡顿 & 斜拍自动识别四角不准
+- **来源**：真机实测反馈 + 第 7 轮专项回归
+- **位置**：`DocumentScanStudio.kt`、`DocumentScanner.kt`、`DocumentScannerAndV13Test.kt`
+- **根因**：
+  1. **卡顿元凶**：`QuadCornerEditorCanvas` 将 `quad` 放入 `.pointerInput(bitmap, quad, boxSize)` key 中，手指每移动 1px 就销毁重启拖拽协程；且放大镜每帧在主线程调用 `Bitmap.createBitmap(...)` 裁剪 12MP 原图并重新上传 GPU 纹理，引发严重 GC 掉帧；
+  2. **斜角不准元凶**：旧版对普通 Sobel 边缘取 `x±y` 极值，既会被纸内文字/表格线与桌面杂物抢角点，也无法适配大角度斜拍梯形和旋转纸张。
+- **修正方案**：
+  - **60–120fps 丝滑手动拉正**：移除 `pointerInput` 中的 `quad` key（改用 `rememberUpdatedState`）、后台预生成 1600px 显示图、用零分配 `Canvas.drawImage(srcOffset, srcSize)` 绘制自动避让手指的画布级放大镜、新增 **4 条边中点手柄**（共 8 手柄）、实时防自交凸四边形校验，并将「自动检测」移至 `Dispatchers.Default` 异步执行；
+  - **混合斜拍四角检测引擎**：先用可分离形态学闭运算（`dilate → erode`）抹平纸内文字/表格/红章干扰，结合彩色 Sobel + NMS，同时运行 **梯度定向霍夫 4 线求交** 与 **背景色差 Otsu 连通域 + 凸包最小面积损失 4 角缩减**（旋转与透视不变），再以四边方向边缘支持率 + 内外颜色对比度 + 内部均匀度统一评分择优。
+- **回归验证**：新增高难度斜拍梯形（含木纹桌面、桌面杂物、纸内 9 行密字与红章）及浅色暖木桌 18° 旋转纸张 2 项测试，四角均精准命中（误差 `< 4.5%`），总计 **43 / 43 项全部通过**。
+
 ---
 
-## 三、自动化测试用例清单（41 / 41 通过）
+## 三、自动化测试用例清单（43 / 43 通过）
 
 | 测试类 | 用例数 | 验证内容 | 结果 |
 | :--- | :---: | :--- | :---: |
@@ -143,15 +155,15 @@
 | `EditorViewModelAndroidTest` | 2 | `40×30` 极小图新增与极限拖边/缩放防崩溃、完整编辑/撤销/重做/还原/删自定义块状态机 | PASS |
 | `MainActivityAndClosedLoopTest` | 3 | `MainActivity` 接收外部 `ACTION_SEND` 分享图片生命周期、`clampPanOffset` 边界钳位、内置示例图深色横幅取色→擦除改字→导出全闭环 | PASS |
 | `TypographyMatchingAndroidTest` | 5 | 1:1 实体字高精确反解（误差 <8%）、字重单调性与宋体/黑体笔画比判别、平滑渐变 vs 噪点照片区分、局部对比预览裁剪、真实 `.ttf` 自定义字体导入与非法扩展名拦截 | PASS |
-| `DocumentScannerAndV13Test` | 5 | 深色桌面自动四角检测与透视拉正、6 种扫描滤镜（去红章/去阴影/黑白防空心）、`1080×4800` 无损长截图与纵向分片 IoU 去重、表格按列拆框与混排字号拆分、旋转文字渲染与 PDF 1.4 导出魔数校验 | PASS |
-| **合计** | **41** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ 排版还原 + 扫描增强** | **41 / 41 PASS** |
+| `DocumentScannerAndV13Test` | 7 | 深色桌面自动四角检测与透视拉正、斜拍梯形（含桌面杂物+纸内密字+红章）精准四角检测、浅色木桌 18° 旋转纸张检测与防自交校验、6 种扫描滤镜（去红章/去阴影/黑白防空心）、`1080×4800` 无损长截图与纵向分片 IoU 去重、表格按列拆框与混排字号拆分、旋转文字渲染与 PDF 1.4 导出魔数校验 | PASS |
+| **合计** | **43** | **覆盖纯算法 + Android Framework（API 27/28/34 + Native Skia）+ 排版还原 + 斜拍扫描增强** | **43 / 43 PASS** |
 
 ---
 
 ## 四、Release 正式包产物校验记录
 
-- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.3.0-release.apk`）
-- **包体积**：`41 MB`（零 OpenCV 依赖，含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
-- **签名验证（`apksigner verify --verbose`）**：`Verifies`（APK Signature Scheme v2: `true`，`Number of signers: 1`）
-- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='5'`，`versionName='1.3.0'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
+- **APK 路径**：`app/build/outputs/apk/release/app-release.apk`（发布名：`TesseractEditor-v1.3.1-release.apk`）
+- **包体积**：`40.5 MB`（零 OpenCV 依赖，含全 4 架构 `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` 的 `libtesseract.so`、`libleptonica.so` 及 3 份离线 `traineddata` 字库）
+- **签名验证（`apksigner verify --verbose`）**：`Verifies`（APK Signature Scheme v2: `true`，v3: `true`，永久正式签名证书 `CN=Tesseract Editor`）
+- **元数据校验（`aapt2 dump badging`）**：`package='com.tesseracteditor.app'`，`versionCode='6'`，`versionName='1.3.1'`，`minSdkVersion='24'`，`targetSdkVersion='35'`
 - **混淆后 JNI 留存校验（`dexdump`）**：`TessBaseAPI`、`ResultIterator`、`PageIterator`、`ProgressNotifier`、`ProgressValues`、`PageSegMode`、`PageIteratorLevel`、`OcrEngineMode` 全部完整保留

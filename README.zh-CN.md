@@ -57,7 +57,7 @@
 环境要求：JDK 17+、Android SDK (API 35)、Gradle 8.8+。
 
 ```bash
-# 运行全部 41 项单元测试与 Robolectric Android 框架集成测试
+# 运行全部 43 项单元测试与 Robolectric Android 框架集成测试
 ./gradlew testDebugUnitTest
 
 # 运行 Android Lint 静态检查

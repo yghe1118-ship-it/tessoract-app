@@ -65,6 +65,131 @@ class DocumentScannerAndV13Test {
     }
 
     @Test
+    fun detectDocumentQuadAccuratelyFindsObliqueTrapezoidWithDenseTextAndDeskClutter() {
+        val w = 480
+        val h = 560
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        // Textured dark-brown wooden desk with streaks
+        c.drawColor(Color.rgb(68, 52, 42))
+        val streakPaint = Paint().apply { color = Color.rgb(82, 64, 52); strokeWidth = 3f }
+        for (y in 0 until h step 14) {
+            c.drawLine(0f, y.toFloat(), w.toFloat(), (y + 6).toFloat(), streakPaint)
+        }
+        // Bright desk clutter near top-left & bottom-right corners (used to hijack naive x+y detector!)
+        c.drawRect(14f, 16f, 52f, 44f, Paint().apply { color = Color.rgb(210, 210, 215) })
+        c.drawRect(435f, 515f, 466f, 544f, Paint().apply { color = Color.rgb(195, 195, 200) })
+
+        // True oblique perspective trapezoid paper sheet
+        val tl = 120f to 75f
+        val tr = 365f to 105f
+        val br = 415f to 475f
+        val bl = 55f to 440f
+        val paperPath = android.graphics.Path().apply {
+            moveTo(tl.first, tl.second)
+            lineTo(tr.first, tr.second)
+            lineTo(br.first, br.second)
+            lineTo(bl.first, bl.second)
+            close()
+        }
+        c.drawPath(paperPath, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(248, 247, 244) })
+
+        // Draw dense dark printed text lines & red stamp inside the paper
+        val inkPaint = Paint().apply { color = Color.rgb(25, 25, 25); strokeWidth = 4f }
+        for (row in 0 until 9) {
+            val f = 0.18f + row * 0.08f
+            val lx = tl.first + (bl.first - tl.first) * f + 24f
+            val ly = tl.second + (bl.second - tl.second) * f
+            val rx = tr.first + (br.first - tr.first) * f - 24f
+            val ry = tr.second + (br.second - tr.second) * f
+            c.drawLine(lx, ly, rx, ry, inkPaint)
+        }
+        c.drawCircle(300f, 340f, 24f, Paint().apply {
+            color = Color.rgb(215, 42, 42)
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        })
+
+        val detected = DocumentScanner.detectDocumentQuad(bmp)
+        fun assertCornerNear(name: String, actualX: Float, actualY: Float, expX: Float, expY: Float) {
+            val dx = kotlin.math.abs(actualX - expX / (w - 1f))
+            val dy = kotlin.math.abs(actualY - expY / (h - 1f))
+            assertTrue(
+                "$name mismatch: got ($actualX, $actualY), expected (${expX / (w - 1f)}, ${expY / (h - 1f)}), err=($dx, $dy)",
+                dx <= 0.045f && dy <= 0.045f
+            )
+        }
+        assertCornerNear("TL", detected.topLeftX, detected.topLeftY, tl.first, tl.second)
+        assertCornerNear("TR", detected.topRightX, detected.topRightY, tr.first, tr.second)
+        assertCornerNear("BR", detected.bottomRightX, detected.bottomRightY, br.first, br.second)
+        assertCornerNear("BL", detected.bottomLeftX, detected.bottomLeftY, bl.first, bl.second)
+        assertTrue(detected.isStrictlyConvex())
+    }
+
+    @Test
+    fun detectDocumentQuadFindsRotatedSheetOnLightBeigeDeskAndConvexityGuardsHold() {
+        val w = 480
+        val h = 560
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        // Light warm beige wooden desk (low luminance contrast vs paper, distinct chroma)
+        c.drawColor(Color.rgb(198, 166, 130))
+
+        // Rotated ~18° white sheet centered in frame
+        val cx = 240f
+        val cy = 280f
+        val hw = 130f
+        val hh = 175f
+        val rad = Math.toRadians(18.0)
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        fun rot(lx: Float, ly: Float) = (cx + lx * cosA - ly * sinA) to (cy + lx * sinA + ly * cosA)
+        val tl = rot(-hw, -hh)
+        val tr = rot(hw, -hh)
+        val br = rot(hw, hh)
+        val bl = rot(-hw, hh)
+
+        val sheetPath = android.graphics.Path().apply {
+            moveTo(tl.first, tl.second)
+            lineTo(tr.first, tr.second)
+            lineTo(br.first, br.second)
+            lineTo(bl.first, bl.second)
+            close()
+        }
+        c.drawPath(sheetPath, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(246, 248, 250) })
+
+        // Dense text lines inside rotated sheet
+        val txtPaint = Paint().apply { color = Color.rgb(30, 30, 30); strokeWidth = 3f }
+        for (i in -5..5) {
+            val a = rot(-hw + 22f, i * 24f)
+            val b = rot(hw - 22f, i * 24f)
+            c.drawLine(a.first, a.second, b.first, b.second, txtPaint)
+        }
+
+        val detected = DocumentScanner.detectDocumentQuad(bmp)
+        fun assertNear(name: String, ax: Float, ay: Float, exp: Pair<Float, Float>) {
+            val dx = kotlin.math.abs(ax - exp.first / (w - 1f))
+            val dy = kotlin.math.abs(ay - exp.second / (h - 1f))
+            assertTrue(
+                "$name mismatch on light beige desk: got ($ax,$ay), expected (${exp.first / (w - 1f)},${exp.second / (h - 1f)})",
+                dx <= 0.05f && dy <= 0.05f
+            )
+        }
+        assertNear("TL", detected.topLeftX, detected.topLeftY, tl)
+        assertNear("TR", detected.topRightX, detected.topRightY, tr)
+        assertNear("BR", detected.bottomRightX, detected.bottomRightY, br)
+        assertNear("BL", detected.bottomLeftX, detected.bottomLeftY, bl)
+
+        // Verify convexity & edge translation guards
+        assertTrue(DocumentQuad.DEFAULT_INSET.isStrictlyConvex())
+        val bowtie = DocumentQuad(0.1f, 0.1f, 0.9f, 0.9f, 0.9f, 0.1f, 0.1f, 0.9f)
+        assertTrue("Bowtie self-intersecting quad must be rejected", !bowtie.isStrictlyConvex())
+        val shiftedTop = DocumentQuad.DEFAULT_INSET.withEdgeTranslated(0, 0f, 0.05f)
+        assertEquals(0.11f, shiftedTop.topLeftY, 0.001f)
+        assertEquals(0.11f, shiftedTop.topRightY, 0.001f)
+    }
+
+    @Test
     fun scanFiltersRemoveRedStampAndFlattenShadowCleanly() {
         val w = 160
         val h = 120
